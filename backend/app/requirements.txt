@@ -1,0 +1,12 @@
+# để cả 4 người làm Backend cài chung đúng bộ thư viện
+fastapi
+uvicorn[standard]
+pydantic>=2.0
+sqlalchemy
+httpx
+pyyaml
+jsonschema
+jsonpath-ng
+openapi-spec-validator
+google-genai
+python-dotenv
