@@ -1,0 +1,159 @@
+[
+  {
+    "test_id": "tc_01",
+    "endpoint_id": "ep_01",
+    "field_path": "body.*",
+    "rule_hash": "sha256_ep01_v1_9a8b7c",
+    "test_type": "positive",
+    "title": "Tạo sản phẩm hợp lệ đầy đủ các trường bắt buộc",
+    "prerequisites": [
+      {
+        "action": "POST /auth/login",
+        "headers": { "Content-Type": "application/json" },
+        "body": { "username": "admin", "password": "secret" },
+        "extract": { "token": "$.access_token" }
+      }
+    ],
+    "request": {
+      "method": "POST",
+      "path": "/api/products",
+      "headers": {
+        "Authorization": "Bearer {{token}}",
+        "Content-Type": "application/json"
+      },
+      "query": {},
+      "body": {
+        "name": "Bàn phím cơ K2",
+        "price": 1500000,
+        "stock": 25
+      }
+    },
+    "extract_vars": { "created_id": "$.id" },
+    "assertions": {
+      "expected_status": 201,
+      "schema_check": true,
+      "business_check": {
+        "method": "GET",
+        "path": "/api/products/{{created_id}}",
+        "expected_status": 200,
+        "expected_fields": { "name": "Bàn phím cơ K2" }
+      }
+    },
+    "teardown": {
+      "method": "DELETE",
+      "path": "/api/products/{{created_id}}",
+      "headers": { "Authorization": "Bearer {{token}}" }
+    },
+    "validation_status": "Valid",
+    "validation_errors": []
+  },
+  {
+    "test_id": "tc_02",
+    "endpoint_id": "ep_01",
+    "field_path": "body.price",
+    "rule_hash": "sha256_ep01_v1_9a8b7c",
+    "test_type": "boundary",
+    "title": "Biên dưới: Tạo sản phẩm với price = 0",
+    "prerequisites": [
+      {
+        "action": "POST /auth/login",
+        "headers": { "Content-Type": "application/json" },
+        "body": { "username": "admin", "password": "secret" },
+        "extract": { "token": "$.access_token" }
+      }
+    ],
+    "request": {
+      "method": "POST",
+      "path": "/api/products",
+      "headers": {
+        "Authorization": "Bearer {{token}}",
+        "Content-Type": "application/json"
+      },
+      "query": {},
+      "body": {
+        "name": "Quà tặng kèm",
+        "price": 0,
+        "stock": 100
+      }
+    },
+    "extract_vars": { "created_id": "$.id" },
+    "assertions": {
+      "expected_status": 201,
+      "schema_check": true,
+      "business_check": {
+        "method": "GET",
+        "path": "/api/products/{{created_id}}",
+        "expected_status": 200,
+        "expected_fields": { "price": 0 }
+      }
+    },
+    "teardown": {
+      "method": "DELETE",
+      "path": "/api/products/{{created_id}}",
+      "headers": { "Authorization": "Bearer {{token}}" }
+    },
+    "validation_status": "Warning",
+    "validation_errors": [
+      "Giá trị biên price = 0 hợp lệ theo schema nhưng cần xác nhận nghiệp vụ cho phép sản phẩm 0đ"
+    ]
+  },
+  {
+    "test_id": "tc_03",
+    "endpoint_id": "ep_01",
+    "field_path": "body.price",
+    "rule_hash": "sha256_ep01_v1_9a8b7c",
+    "test_type": "negative",
+    "title": "Negative: Tạo sản phẩm với price âm (-50000)",
+    "prerequisites": [],
+    "request": {
+      "method": "POST",
+      "path": "/api/products",
+      "headers": { "Content-Type": "application/json" },
+      "query": {},
+      "body": {
+        "name": "Sản phẩm lỗi giá",
+        "price": -50000,
+        "stock": 5
+      }
+    },
+    "extract_vars": {},
+    "assertions": {
+      "expected_status": 422,
+      "schema_check": false,
+      "business_check": null
+    },
+    "teardown": null,
+    "validation_status": "Valid",
+    "validation_errors": []
+  },
+  {
+    "test_id": "tc_04",
+    "endpoint_id": "ep_01",
+    "field_path": "body.unknown_field",
+    "rule_hash": "sha256_ep01_v1_9a8b7c",
+    "test_type": "positive",
+    "title": "Test mẫu bị AI sinh sai schema (chờ Auto-heal hoặc sửa tay)",
+    "prerequisites": [],
+    "request": {
+      "method": "POST",
+      "path": "/api/products",
+      "headers": { "Content-Type": "application/json" },
+      "query": {},
+      "body": {
+        "product_title": "Sai tên trường so với Swagger"
+      }
+    },
+    "extract_vars": {},
+    "assertions": {
+      "expected_status": 201,
+      "schema_check": true,
+      "business_check": null
+    },
+    "teardown": null,
+    "validation_status": "Invalid Schema",
+    "validation_errors": [
+      "Thiếu các trường bắt buộc trong Swagger V1: 'name', 'price', 'stock'",
+      "Trường 'product_title' không tồn tại trong body_schema"
+    ]
+  }
+]

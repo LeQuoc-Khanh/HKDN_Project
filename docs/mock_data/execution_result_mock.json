@@ -1,0 +1,76 @@
+{
+  "run_batch_id": "batch_20261223_01",
+  "summary": {
+    "total": 3,
+    "passed": 2,
+    "failed": 1,
+    "errors": 0,
+    "endpoint_coverage_pct": 66.7,
+    "method_coverage_pct": 75.0
+  },
+  "results": [
+    {
+      "run_batch_id": "batch_20261223_01",
+      "test_id": "tc_01",
+      "overall_status": "PASS",
+      "tiers": {
+        "http_status": { "passed": true, "expected": 201, "actual": 201 },
+        "response_schema": { "passed": true, "errors": [] },
+        "business_state": { "passed": true, "detail": "GET /api/products/prod_991 xác nhận bản ghi tồn tại" }
+      },
+      "teardown_status": "CLEANED",
+      "latency_ms": 138,
+      "request_sent": {
+        "method": "POST",
+        "url": "http://localhost:8001/api/products",
+        "body": { "name": "Bàn phím cơ K2", "price": 1500000, "stock": 25 }
+      },
+      "response_received": {
+        "status_code": 201,
+        "body": { "id": "prod_991", "name": "Bàn phím cơ K2", "price": 1500000, "stock": 25 }
+      }
+    },
+    {
+      "run_batch_id": "batch_20261223_01",
+      "test_id": "tc_02",
+      "overall_status": "PASS",
+      "tiers": {
+        "http_status": { "passed": true, "expected": 201, "actual": 201 },
+        "response_schema": { "passed": true, "errors": [] },
+        "business_state": { "passed": true, "detail": "GET /api/products/prod_992 xác nhận price = 0" }
+      },
+      "teardown_status": "CLEANED",
+      "latency_ms": 115,
+      "request_sent": {
+        "method": "POST",
+        "url": "http://localhost:8001/api/products",
+        "body": { "name": "Quà tặng kèm", "price": 0, "stock": 100 }
+      },
+      "response_received": {
+        "status_code": 201,
+        "body": { "id": "prod_992", "name": "Quà tặng kèm", "price": 0, "stock": 100 }
+      }
+    },
+    {
+      "run_batch_id": "batch_20261223_01",
+      "test_id": "tc_03",
+      "overall_status": "FAIL",
+      "tiers": {
+        "http_status": { "passed": false, "expected": 422, "actual": 201 },
+        "response_schema": { "passed": true, "errors": [] },
+        "business_state": { "passed": false, "detail": "Backend V1 chấp nhận price âm (-50000) thay vì chặn 422" }
+      },
+      "teardown_status": "SKIPPED",
+      "latency_ms": 94,
+      "request_sent": {
+        "method": "POST",
+        "url": "http://localhost:8001/api/products",
+        "body": { "name": "Sản phẩm lỗi giá", "price": -50000, "stock": 5 }
+      },
+      "response_received": {
+        "status_code": 201,
+        "body": { "id": "prod_993", "name": "Sản phẩm lỗi giá", "price": -50000, "stock": 5 }
+      }
+    }
+  ]
+}
