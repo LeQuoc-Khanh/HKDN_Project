@@ -9,18 +9,31 @@ from app.schemas.contracts import (
     TestGenerateRequest,
     TestValidateRequest,
 )
+from app.services import ai_generator
 
 router = APIRouter(prefix="/api/tests", tags=["Tests"])
 
 
 @router.post("/generate", response_model=List[DeclarativeTestSpec])
 def generate_tests(payload: TestGenerateRequest, db: Session = Depends(get_db)):
-    # TODO (TV 3 - AI Engineer): Gọi app.services.ai_generator + auto-heal
-    # và lưu bằng crud.bulk_create_test_cases(...)
-    raise HTTPException(
-        status_code=501,
-        detail="AI Test Generator chưa được triển khai (TV 3 phụ trách).",
+    spec = crud.get_swagger_spec(db, payload.spec_id)
+    if not spec:
+        raise HTTPException(status_code=404, detail="Swagger spec không tồn tại")
+
+    all_endpoints = crud.get_endpoints_by_spec(db, payload.spec_id)
+    if not all_endpoints:
+        raise HTTPException(status_code=400, detail="Swagger spec chưa có endpoint nào")
+
+    target_endpoints = crud.get_endpoints_by_ids(db, payload.spec_id, payload.endpoint_ids)
+    if not target_endpoints:
+        raise HTTPException(status_code=404, detail="Không tìm thấy endpoint nào để sinh test")
+
+    generated = ai_generator.generate_tests_for_endpoints(
+        target_endpoints=target_endpoints,
+        all_spec_endpoints=all_endpoints,
     )
+    saved_rows = crud.bulk_create_test_cases(db, generated)
+    return [crud.to_declarative_test_spec(r) for r in saved_rows]
 
 
 @router.post("/validate", response_model=List[DeclarativeTestSpec])

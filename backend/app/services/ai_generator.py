@@ -1,297 +1,433 @@
-"""Hybrid Gemini generator for schema-bound declarative API test specifications.
-
-This module deliberately produces *data*, not runnable test scripts.  The generated
-specifications are validated by the Backend Core team's Static Validation Gate before
-the runner can execute them.
-"""
-
-from __future__ import annotations
-
-import asyncio
-import inspect
 import json
-import os
-from collections.abc import Awaitable, Callable, Mapping
-from enum import Enum
-from typing import Any, Literal, TypeVar
-from uuid import uuid4
+import logging
+import uuid
+from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from google import genai
+from google.genai import types
+from pydantic import BaseModel, Field
 
-from app.prompts.ai_generation import generation_prompt, repair_prompt
+from app.core.config import settings
+from app.db.models import EndpointModel
+from app.prompts.test_gen_prompt import (
+    SYSTEM_INSTRUCTION,
+    build_auto_heal_prompt,
+    build_endpoint_generation_prompt,
+)
+from app.schemas.contracts import (
+    AssertionsSpec,
+    BusinessCheckSpec,
+    DeclarativeTestSpec,
+    PrerequisiteStep,
+    RequestSpec,
+    TeardownSpec,
+)
+try:
+    from app.services import validator
+except ImportError:
+    validator = None  # type: ignore[assignment]
+
+logger = logging.getLogger(__name__)
 
 
-class TestType(str, Enum):
-    POSITIVE = "positive"
-    NEGATIVE = "negative"
-    BOUNDARY = "boundary"
+# ==========================================
+# GEMINI-SAFE STRUCTURED OUTPUT DTOs
+# (Uses JSON-encoded strings for arbitrary dict fields to avoid Gemini's
+#  non-empty OBJECT property restriction.)
+# ==========================================
+class PrerequisiteDTO(BaseModel):
+    action: str = Field(..., description="e.g. 'POST /api/v1/customers'")
+    headers_json: str = Field(default='{"Content-Type": "application/json"}')
+    body_json: str = Field(default="null")
+    extract_json: str = Field(default="{}")
 
 
-class Prerequisite(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    action: str
-    extract: dict[str, str] = Field(default_factory=dict)
-
-
-class RequestSpec(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    method: str
+class BusinessCheckDTO(BaseModel):
+    method: Literal["GET", "POST", "PUT", "PATCH", "DELETE"] = "GET"
     path: str
-    headers: dict[str, str] = Field(default_factory=dict)
-    params: dict[str, Any] = Field(default_factory=dict)
-    body: dict[str, Any] = Field(default_factory=dict)
+    expected_status: int = 200
+    expected_fields_json: str = Field(default="{}")
 
 
-class BusinessCheck(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    method: str
+class TeardownDTO(BaseModel):
+    method: Literal["DELETE", "PUT", "PATCH", "POST"] = "POST"
     path: str
-    expected_status: int
+    headers_json: str = Field(default="{}")
 
 
-class Assertions(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    expected_status: int = Field(ge=100, le=599)
-    schema_check: bool = True
-    business_check: BusinessCheck | None = None
-
-
-class Teardown(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    method: str
-    path: str
-    headers: dict[str, str] = Field(default_factory=dict)
-
-
-class DeclarativeTestSpec(BaseModel):
-    """Contract consumed by the validator and the deterministic HTTP runner."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    test_id: str
-    endpoint_id: str
-    field_path: str
-    rule_hash: str
-    test_type: TestType
+class GeneratedTestCaseDTO(BaseModel):
+    field_path: str = Field(..., description="e.g. 'body.quantity' or 'path.productId'")
+    test_type: Literal["positive", "negative", "boundary"]
     title: str
-    prerequisites: list[Prerequisite] = Field(default_factory=list)
-    request: RequestSpec
-    extract_vars: dict[str, str] = Field(default_factory=dict)
-    assertions: Assertions
-    teardown: Teardown | None = None
-    validation_status: Literal["Valid", "Warning", "Invalid Schema"] = "Warning"
-    validation_errors: list[Any] = Field(default_factory=list)
+    prerequisites: List[PrerequisiteDTO] = Field(default_factory=list)
+    method: Literal["GET", "POST", "PUT", "PATCH", "DELETE"]
+    path: str
+    headers_json: str = Field(default='{"Content-Type": "application/json"}')
+    query_json: str = Field(default="{}")
+    body_json: str = Field(default="null")
+    extract_vars_json: str = Field(default="{}")
+    expected_status: int
+    schema_check: bool = True
+    business_check: Optional[BusinessCheckDTO] = None
+    teardown: Optional[TeardownDTO] = None
 
 
-class GeneratedTestBatch(BaseModel):
-    """Gemini structured-output envelope, enforcing all three test categories."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    test_cases: list[DeclarativeTestSpec] = Field(min_length=3, max_length=3)
+class GeneratedTestBatchDTO(BaseModel):
+    test_cases: List[GeneratedTestCaseDTO]
 
 
-class AIGenerationError(RuntimeError):
-    """Raised when Gemini cannot return a contract-compliant response."""
+def _safe_json_loads(raw: str, default: Any) -> Any:
+    if not raw or not isinstance(raw, str):
+        return default
+    text = raw.strip()
+    if text == "" or text.lower() == "null":
+        return default
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return default
 
 
-ValidationCallback = Callable[[DeclarativeTestSpec], Any | Awaitable[Any]]
-T = TypeVar("T", bound=BaseModel)
-
-
-class HybridTestGenerator:
-    """Combine deterministic skeletons, Gemini Structured Outputs and auto-healing.
-
-    ``validator`` is intentionally injected because validator.py is owned by the
-    Backend Core team. It may be a sync or async callable and may return either a
-    mapping/Pydantic object with ``validation_status`` and ``validation_errors``.
-    """
-
-    def __init__(
-        self,
-        *,
-        api_key: str | None = None,
-        model: str = "gemini-2.5-flash",
-        validator: ValidationCallback | None = None,
-        max_heal_attempts: int = 2,
-        client: Any | None = None,
-    ) -> None:
-        if max_heal_attempts < 0:
-            raise ValueError("max_heal_attempts must be zero or greater")
-        self._api_key = api_key or os.getenv("GEMINI_API_KEY")
-        self._model = model
-        self._validator = validator
-        self._max_heal_attempts = max_heal_attempts
-        self._client = client
-
-    async def generate(self, endpoint: Mapping[str, Any] | BaseModel) -> list[DeclarativeTestSpec]:
-        """Generate and validate one positive, negative and boundary test per endpoint."""
-        endpoint_data = self._endpoint_data(endpoint)
-        skeletons = self.build_rule_based_skeletons(endpoint_data)
-        batch = await self._generate_structured(
-            GeneratedTestBatch,
-            generation_prompt(endpoint=endpoint_data, skeletons=[s.model_dump(mode="json") for s in skeletons]),
+def _dto_to_declarative_spec(
+    dto: GeneratedTestCaseDTO,
+    endpoint: EndpointModel,
+) -> DeclarativeTestSpec:
+    prereqs: List[PrerequisiteStep] = []
+    for step in dto.prerequisites:
+        headers = _safe_json_loads(step.headers_json, {})
+        body = _safe_json_loads(step.body_json, None)
+        extract = _safe_json_loads(step.extract_json, {})
+        prereqs.append(
+            PrerequisiteStep(
+                action=step.action,
+                headers=headers if isinstance(headers, dict) else {},
+                body=body if isinstance(body, dict) else None,
+                extract=extract if isinstance(extract, dict) else {},
+            )
         )
-        cases = self._lock_contract_fields(batch.test_cases, skeletons)
-        return [await self._validate_and_heal(case, endpoint_data) for case in cases]
 
-    def build_rule_based_skeletons(self, endpoint: Mapping[str, Any] | BaseModel) -> list[DeclarativeTestSpec]:
-        """Create non-negotiable metadata and routing fields before the AI is called."""
-        data = self._endpoint_data(endpoint)
-        endpoint_id = self._required_text(data, "endpoint_id")
-        path = self._required_text(data, "path")
-        method = self._required_text(data, "method").upper()
-        rule_hash = self._required_text(data, "rule_hash")
-        target = self._target_field(data)
+    req_headers = _safe_json_loads(dto.headers_json, {})
+    req_query = _safe_json_loads(dto.query_json, {})
+    req_body = _safe_json_loads(dto.body_json, None)
+    extract_vars = _safe_json_loads(dto.extract_vars_json, {})
 
-        return [
-            DeclarativeTestSpec(
-                test_id=f"tc_{uuid4().hex}", endpoint_id=endpoint_id,
-                field_path=target, rule_hash=rule_hash, test_type=test_type,
-                title=f"{test_type.value.title()} test for {method} {path}",
-                request=RequestSpec(method=method, path=path),
-                assertions=Assertions(expected_status=200),
-            )
-            for test_type in TestType
-        ]
+    business_check = None
+    if dto.business_check:
+        exp_fields = _safe_json_loads(dto.business_check.expected_fields_json, {})
+        business_check = BusinessCheckSpec(
+            method=dto.business_check.method,
+            path=dto.business_check.path,
+            expected_status=dto.business_check.expected_status,
+            expected_fields=exp_fields if isinstance(exp_fields, dict) else {},
+        )
 
-    async def _validate_and_heal(self, spec: DeclarativeTestSpec, endpoint: dict[str, Any]) -> DeclarativeTestSpec:
-        if self._validator is None:
-            return spec
+    teardown = None
+    if dto.teardown:
+        td_headers = _safe_json_loads(dto.teardown.headers_json, {})
+        teardown = TeardownSpec(
+            method=dto.teardown.method,
+            path=dto.teardown.path,
+            headers=td_headers if isinstance(td_headers, dict) else {},
+        )
 
-        current = spec
-        for attempt in range(self._max_heal_attempts + 1):
-            status, errors = await self._run_validator(current)
-            current = current.model_copy(update={"validation_status": status, "validation_errors": errors})
-            if status != "Invalid Schema":
-                return current
-            if attempt == self._max_heal_attempts:
-                return current
+    return DeclarativeTestSpec(
+        test_id=str(uuid.uuid4()),
+        endpoint_id=endpoint.id,
+        field_path=dto.field_path or "request.*",
+        rule_hash=endpoint.rule_hash,
+        test_type=dto.test_type,
+        title=dto.title,
+        prerequisites=prereqs,
+        request=RequestSpec(
+            method=dto.method,
+            path=dto.path,
+            headers=req_headers if isinstance(req_headers, dict) else {},
+            query=req_query if isinstance(req_query, dict) else {},
+            body=req_body,
+        ),
+        extract_vars=extract_vars if isinstance(extract_vars, dict) else {},
+        assertions=AssertionsSpec(
+            expected_status=dto.expected_status,
+            schema_check=dto.schema_check,
+            business_check=business_check,
+        ),
+        teardown=teardown,
+        validation_status="Warning",
+        validation_errors=[],
+    )
 
-            repaired = await self._generate_structured(
-                DeclarativeTestSpec,
-                repair_prompt(
-                    endpoint=endpoint,
-                    previous_spec=current.model_dump(mode="json"),
-                    validation_errors=errors,
-                ),
-            )
-            current = self._lock_contract_fields([repaired], [current])[0]
 
-        return current  # Defensive: loop always returns.
+def _endpoint_prompt_payload(endpoint: EndpointModel) -> Dict[str, Any]:
+    rules = dict(endpoint.rules_json or {})
+    response_codes = sorted((rules.get("_response_schemas") or {}).keys())
+    return {
+        "method": endpoint.method,
+        "path": endpoint.path,
+        "summary": endpoint.summary,
+        "description": rules.get("_description", ""),
+        "examples": rules.get("_examples", {}),
+        "params_schema": endpoint.params_schema or {},
+        "body_schema": endpoint.body_schema or {},
+        "response_status_codes": response_codes,
+    }
 
-    async def _run_validator(self, spec: DeclarativeTestSpec) -> tuple[str, list[Any]]:
-        result = self._validator(spec)  # type: ignore[misc]
-        if inspect.isawaitable(result):
-            result = await result
-        data = self._as_dict(result)
-        status = str(data.get("validation_status", data.get("status", "Warning")))
-        errors = data.get("validation_errors", data.get("errors", [])) or []
-        if not isinstance(errors, list):
-            errors = [errors]
-        if status not in {"Valid", "Warning", "Invalid Schema"}:
-            status = "Invalid Schema" if errors else "Warning"
-        return status, errors
 
-    async def _generate_structured(self, schema: type[T], prompt: str) -> T:
-        """Call google-genai off the event loop and parse its Pydantic output."""
-        return await asyncio.to_thread(self._generate_structured_sync, schema, prompt)
+def _build_all_endpoints_summary(all_endpoints: List[EndpointModel]) -> List[Dict[str, Any]]:
+    summary = []
+    for ep in all_endpoints:
+        rules = ep.rules_json or {}
+        summary.append(
+            {
+                "method": ep.method,
+                "path": ep.path,
+                "summary": ep.summary,
+                "description": rules.get("_description", ""),
+                "examples": rules.get("_examples", {}),
+                "response_codes": sorted((rules.get("_response_schemas") or {}).keys()),
+            }
+        )
+    return summary
 
-    def _generate_structured_sync(self, schema: type[T], prompt: str) -> T:
+
+def _call_gemini_model(
+    client: genai.Client, model_name: str, prompt: str
+) -> List[GeneratedTestCaseDTO]:
+    response = client.models.generate_content(
+        model=model_name,
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            system_instruction=SYSTEM_INSTRUCTION,
+            response_mime_type="application/json",
+            response_schema=GeneratedTestBatchDTO,
+            temperature=0.2,
+        ),
+    )
+    if response.parsed is not None:
+        batch = GeneratedTestBatchDTO.model_validate(response.parsed)
+        return batch.test_cases
+    if response.text:
+        batch = GeneratedTestBatchDTO.model_validate_json(response.text)
+        return batch.test_cases
+    return []
+
+
+def _call_gemini_structured(prompt: str) -> List[GeneratedTestCaseDTO]:
+    client = genai.Client(api_key=settings.GEMINI_API_KEY)
+    candidates = list(
+        dict.fromkeys([settings.GEMINI_MODEL, "gemini-3.5-flash-lite", "gemini-2.5-flash"])
+    )
+    last_exc: Optional[Exception] = None
+    for model_name in candidates:
         try:
-            from google import genai
-            from google.genai import types
-        except ImportError as exc:  # Keeps imports/test doubles usable without the SDK.
-            raise AIGenerationError("google-genai is required; install backend/app/requirements.txt") from exc
-
-        if self._client is None:
-            if not self._api_key:
-                raise AIGenerationError("GEMINI_API_KEY is not configured")
-            self._client = genai.Client(api_key=self._api_key)
-
-        try:
-            response = self._client.models.generate_content(
-                model=self._model,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    response_schema=schema,
-                    temperature=0.2,
-                ),
-            )
-            parsed = getattr(response, "parsed", None)
-            if isinstance(parsed, schema):
-                return parsed
-            if isinstance(parsed, BaseModel):
-                return schema.model_validate(parsed.model_dump())
-            if parsed is not None:
-                return schema.model_validate(parsed)
-            return schema.model_validate_json(response.text)
-        except (ValidationError, ValueError, TypeError, json.JSONDecodeError) as exc:
-            raise AIGenerationError("Gemini returned JSON that violates the DeclarativeTestSpec contract") from exc
+            return _call_gemini_model(client, model_name, prompt)
         except Exception as exc:
-            raise AIGenerationError(f"Gemini generation failed: {exc}") from exc
+            last_exc = exc
+            if "404" in str(exc) or "NOT_FOUND" in str(exc):
+                logger.info("Model %s not available, trying next candidate...", model_name)
+                continue
+            raise
+    if last_exc:
+        raise last_exc
+    return []
 
-    @staticmethod
-    def _lock_contract_fields(
-        generated: list[DeclarativeTestSpec], skeletons: list[DeclarativeTestSpec]
-    ) -> list[DeclarativeTestSpec]:
-        """Prevent an LLM response from changing Swagger-linked identity/routing data."""
-        expected = {item.test_type: item for item in skeletons}
-        actual = {item.test_type: item for item in generated}
-        if set(actual) != set(expected):
-            raise AIGenerationError("Gemini must return exactly positive, negative and boundary test cases")
 
-        locked: list[DeclarativeTestSpec] = []
-        for test_type in (kind for kind in TestType if kind in expected):
-            item, base = actual[test_type], expected[test_type]
-            locked.append(item.model_copy(update={
-                "test_id": base.test_id,
-                "endpoint_id": base.endpoint_id,
-                "field_path": base.field_path,
-                "rule_hash": base.rule_hash,
-                "test_type": base.test_type,
-                "request": item.request.model_copy(update={"method": base.request.method, "path": base.request.path}),
-            }))
-        return locked
+# ==========================================
+# DETERMINISTIC RULE-BASED FALLBACK GENERATOR
+# (Guarantees zero downtime if Gemini key is absent or rate-limited)
+# ==========================================
+def _sample_value_from_schema(prop_name: str, schema: Dict[str, Any]) -> Any:
+    if not isinstance(schema, dict):
+        return "sample"
+    if "const" in schema:
+        return schema["const"]
+    if "enum" in schema and schema["enum"]:
+        return schema["enum"][0]
+    t = schema.get("type", "string")
+    fmt = schema.get("format", "")
+    if t == "integer":
+        return int(schema.get("minimum", 1))
+    if t == "number":
+        return float(schema.get("minimum", 1.0))
+    if t == "boolean":
+        return True
+    if fmt == "email":
+        return "{{unique_email}}"
+    if fmt == "uuid":
+        return "00000000-0000-4000-8000-000000000101"
+    return f"Test {prop_name}"
 
-    @staticmethod
-    def _endpoint_data(endpoint: Mapping[str, Any] | BaseModel) -> dict[str, Any]:
-        data = endpoint.model_dump(mode="json") if isinstance(endpoint, BaseModel) else dict(endpoint)
-        for key in ("endpoint_id", "path", "method", "rule_hash"):
-            if not data.get(key):
-                raise ValueError(f"EndpointSpec is missing required field: {key}")
-        return data
 
-    @staticmethod
-    def _required_text(data: Mapping[str, Any], key: str) -> str:
-        value = data.get(key)
-        if not isinstance(value, str) or not value.strip():
-            raise ValueError(f"EndpointSpec.{key} must be a non-empty string")
-        return value
+def _rule_based_fallback_tests(endpoint: EndpointModel) -> List[DeclarativeTestSpec]:
+    rules = endpoint.rules_json or {}
+    examples = rules.get("_examples", {})
+    param_examples = examples.get("params", {})
+    body_examples = examples.get("body", [])
+    response_codes = (rules.get("_response_schemas") or {}).keys()
+    ok_status = 201 if "201" in response_codes else 200
 
-    @staticmethod
-    def _target_field(endpoint: Mapping[str, Any]) -> str:
-        required = endpoint.get("required_fields") or []
-        if isinstance(required, list) and required and isinstance(required[0], str):
-            return f"body.{required[0]}"
-        rules = endpoint.get("rules") or endpoint.get("rules_json") or {}
-        if isinstance(rules, Mapping) and rules:
-            return f"body.{next(iter(rules))}"
-        return "body"
+    # Resolve path with example value or UUID fallback
+    concrete_path = endpoint.path
+    for p_name, p_meta in (endpoint.params_schema or {}).items():
+        if isinstance(p_meta, dict) and p_meta.get("in") == "path":
+            ex_list = param_examples.get(p_name, [])
+            ex_val = ex_list[0]["value"] if ex_list and isinstance(ex_list[0], dict) else "00000000-0000-4000-8000-000000000101"
+            concrete_path = concrete_path.replace("{" + p_name + "}", str(ex_val))
 
-    @staticmethod
-    def _as_dict(value: Any) -> dict[str, Any]:
-        if isinstance(value, BaseModel):
-            return value.model_dump(mode="json")
-        if isinstance(value, Mapping):
-            return dict(value)
-        return {
-            "validation_status": getattr(value, "validation_status", getattr(value, "status", "Warning")),
-            "validation_errors": getattr(value, "validation_errors", getattr(value, "errors", [])),
-        }
+    # Build positive body
+    body_schema = endpoint.body_schema or {}
+    pos_body = None
+    if body_schema:
+        if body_examples and isinstance(body_examples[0], dict) and isinstance(body_examples[0].get("value"), dict):
+            pos_body = dict(body_examples[0]["value"])
+            if "email" in pos_body:
+                pos_body["email"] = "{{unique_email}}"
+        else:
+            pos_body = {
+                k: _sample_value_from_schema(k, v)
+                for k, v in (body_schema.get("properties") or {}).items()
+            }
+
+    tests: List[DeclarativeTestSpec] = [
+        DeclarativeTestSpec(
+            test_id=str(uuid.uuid4()),
+            endpoint_id=endpoint.id,
+            field_path="request.*",
+            rule_hash=endpoint.rule_hash,
+            test_type="positive",
+            title=f"Positive (Rule-based): {endpoint.method} {endpoint.path} hợp lệ",
+            prerequisites=[],
+            request=RequestSpec(
+                method=endpoint.method,  # type: ignore[arg-type]
+                path=concrete_path,
+                headers={"Content-Type": "application/json"} if pos_body is not None else {},
+                query={},
+                body=pos_body,
+            ),
+            extract_vars={},
+            assertions=AssertionsSpec(expected_status=ok_status, schema_check=True),
+            teardown=None,
+            validation_status="Warning",
+            validation_errors=[],
+        )
+    ]
+
+    # Negative test
+    neg_path = concrete_path
+    neg_body = dict(pos_body) if isinstance(pos_body, dict) else pos_body
+    neg_field = "request.*"
+    if isinstance(neg_body, dict) and neg_body:
+        first_key = next(iter(neg_body.keys()))
+        neg_body.pop(first_key)
+        neg_field = f"body.{first_key}"
+    elif "{" in endpoint.path:
+        for p_name, p_meta in (endpoint.params_schema or {}).items():
+            if isinstance(p_meta, dict) and p_meta.get("in") == "path":
+                neg_path = endpoint.path.replace("{" + p_name + "}", "not-a-valid-uuid")
+                neg_field = f"path.{p_name}"
+                break
+
+    tests.append(
+        DeclarativeTestSpec(
+            test_id=str(uuid.uuid4()),
+            endpoint_id=endpoint.id,
+            field_path=neg_field,
+            rule_hash=endpoint.rule_hash,
+            test_type="negative",
+            title=f"Negative (Rule-based): {endpoint.method} {endpoint.path} dữ liệu không hợp lệ (422)",
+            prerequisites=[],
+            request=RequestSpec(
+                method=endpoint.method,  # type: ignore[arg-type]
+                path=neg_path,
+                headers={"Content-Type": "application/json"} if neg_body is not None else {},
+                query={},
+                body=neg_body,
+            ),
+            extract_vars={},
+            assertions=AssertionsSpec(expected_status=422, schema_check=True),
+            teardown=None,
+            validation_status="Warning",
+            validation_errors=[],
+        )
+    )
+    return tests
+
+
+def generate_tests_for_endpoints(
+    target_endpoints: List[EndpointModel],
+    all_spec_endpoints: List[EndpointModel],
+) -> List[DeclarativeTestSpec]:
+    """
+    Hybrid AI Generator + Static Validation Gate + Auto-Heal loop.
+    1. Calls Gemini Structured Outputs with full spec dependency context.
+    2. Validates every generated test via validator.validate_single_test_spec.
+    3. Auto-heals any 'Invalid Schema' tests with 1 targeted Gemini retry.
+    4. Falls back to deterministic rule-based generation if Gemini fails.
+    """
+    all_summary = _build_all_endpoints_summary(all_spec_endpoints)
+    final_specs: List[DeclarativeTestSpec] = []
+
+    use_gemini = bool(settings.GEMINI_API_KEY and "your_gemini" not in settings.GEMINI_API_KEY)
+
+    for endpoint in target_endpoints:
+        ep_payload = _endpoint_prompt_payload(endpoint)
+        generated_specs: List[DeclarativeTestSpec] = []
+
+        if use_gemini:
+            try:
+                prompt = build_endpoint_generation_prompt(ep_payload, all_summary)
+                dtos = _call_gemini_structured(prompt)
+                generated_specs = [_dto_to_declarative_spec(d, endpoint) for d in dtos]
+            except Exception as exc:
+                logger.warning(
+                    "Gemini generation failed for %s %s: %s. Falling back to rule-based.",
+                    endpoint.method,
+                    endpoint.path,
+                    exc,
+                )
+
+        if not generated_specs:
+            generated_specs = _rule_based_fallback_tests(endpoint)
+
+        # Pass 1: Static Validation Gate (if TV 2 validator is available)
+        if validator is None:
+            final_specs.extend(generated_specs)
+            continue
+
+        valid_or_warn: List[DeclarativeTestSpec] = []
+        broken_specs: List[DeclarativeTestSpec] = []
+        for spec in generated_specs:
+            status, errors = validator.validate_single_test_spec(spec, endpoint)
+            spec.validation_status = status
+            spec.validation_errors = errors
+            if status == "Invalid Schema":
+                broken_specs.append(spec)
+            else:
+                valid_or_warn.append(spec)
+
+        # Pass 2: Auto-Heal any Invalid Schema test cases via Gemini
+        if broken_specs and use_gemini:
+            try:
+                broken_payload = [
+                    {
+                        "test_case": b.model_dump(mode="json"),
+                        "validation_errors": b.validation_errors,
+                    }
+                    for b in broken_specs
+                ]
+                heal_prompt = build_auto_heal_prompt(ep_payload, broken_payload)
+                healed_dtos = _call_gemini_structured(heal_prompt)
+                healed_specs = [_dto_to_declarative_spec(d, endpoint) for d in healed_dtos]
+                for h_spec in healed_specs:
+                    status, errors = validator.validate_single_test_spec(h_spec, endpoint)
+                    h_spec.validation_status = status
+                    h_spec.validation_errors = errors
+                    valid_or_warn.append(h_spec)
+            except Exception as exc:
+                logger.warning("Auto-heal failed for %s %s: %s", endpoint.method, endpoint.path, exc)
+                valid_or_warn.extend(broken_specs)
+        else:
+            valid_or_warn.extend(broken_specs)
+
+        final_specs.extend(valid_or_warn)
+
+    return final_specs
