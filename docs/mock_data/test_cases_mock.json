@@ -1,0 +1,158 @@
+[
+  {
+    "test_id": "tc_01",
+    "endpoint_id": "ep_04",
+    "field_path": "body.cartId",
+    "rule_hash": "sha256_minishop_v1_create_order",
+    "test_type": "positive",
+    "title": "Chain B: Tạo đơn hàng hợp lệ từ giỏ hàng OPEN có 3 sản phẩm NOTE",
+    "prerequisites": [
+      {
+        "action": "POST /api/v1/customers",
+        "headers": { "Content-Type": "application/json" },
+        "body": {
+          "name": "Minh Le",
+          "email": "chainb_{{timestamp}}@example.com"
+        },
+        "extract": { "customer_id": "$.customerId" }
+      },
+      {
+        "action": "POST /api/v1/carts",
+        "headers": { "Content-Type": "application/json" },
+        "body": { "customerId": "{{customer_id}}" },
+        "extract": { "cart_id": "$.cartId" }
+      },
+      {
+        "action": "PUT /api/v1/carts/{{cart_id}}/items/00000000-0000-4000-8000-000000000102",
+        "headers": { "Content-Type": "application/json" },
+        "body": { "quantity": 3 },
+        "extract": {}
+      }
+    ],
+    "request": {
+      "method": "POST",
+      "path": "/api/v1/orders",
+      "headers": { "Content-Type": "application/json" },
+      "query": {},
+      "body": { "cartId": "{{cart_id}}" }
+    },
+    "extract_vars": { "order_id": "$.orderId" },
+    "assertions": {
+      "expected_status": 201,
+      "schema_check": true,
+      "business_check": {
+        "method": "GET",
+        "path": "/api/v1/orders/{{order_id}}",
+        "expected_status": 200,
+        "expected_fields": {
+          "status": "PLACED",
+          "totalAmount": 135000,
+          "currency": "VND"
+        }
+      }
+    },
+    "teardown": {
+      "method": "POST",
+      "path": "/api/v1/orders/{{order_id}}/cancel",
+      "headers": {}
+    },
+    "validation_status": "Valid",
+    "validation_errors": []
+  },
+  {
+    "test_id": "tc_02",
+    "endpoint_id": "ep_03",
+    "field_path": "body.quantity",
+    "rule_hash": "sha256_minishop_v1_set_cart_item",
+    "test_type": "boundary",
+    "title": "Biên trên: Set Cart Item với quantity = 99 (giá trị tối đa theo schema)",
+    "prerequisites": [
+      {
+        "action": "POST /api/v1/carts",
+        "headers": { "Content-Type": "application/json" },
+        "body": { "customerId": "00000000-0000-4000-8000-000000000202" },
+        "extract": { "cart_id": "$.cartId" }
+      }
+    ],
+    "request": {
+      "method": "PUT",
+      "path": "/api/v1/carts/{{cart_id}}/items/00000000-0000-4000-8000-000000000101",
+      "headers": { "Content-Type": "application/json" },
+      "query": {},
+      "body": { "quantity": 99 }
+    },
+    "extract_vars": {},
+    "assertions": {
+      "expected_status": 200,
+      "schema_check": true,
+      "business_check": {
+        "method": "GET",
+        "path": "/api/v1/carts/{{cart_id}}",
+        "expected_status": 200,
+        "expected_fields": { "status": "OPEN", "currency": "VND" }
+      }
+    },
+    "teardown": null,
+    "validation_status": "Warning",
+    "validation_errors": [
+      "Giá trị biên quantity = 99 hợp lệ theo schema (max=99) nhưng cần kiểm tra giới hạn tồn kho nghiệp vụ"
+    ]
+  },
+  {
+    "test_id": "tc_03",
+    "endpoint_id": "ep_03",
+    "field_path": "body.quantity",
+    "rule_hash": "sha256_minishop_v1_set_cart_item",
+    "test_type": "negative",
+    "title": "Negative: Set Cart Item với quantity = 0 (nhỏ hơn minimum = 1)",
+    "prerequisites": [],
+    "request": {
+      "method": "PUT",
+      "path": "/api/v1/carts/00000000-0000-4000-8000-000000000304/items/00000000-0000-4000-8000-000000000102",
+      "headers": { "Content-Type": "application/json" },
+      "query": {},
+      "body": { "quantity": 0 }
+    },
+    "extract_vars": {},
+    "assertions": {
+      "expected_status": 422,
+      "schema_check": true,
+      "business_check": null
+    },
+    "teardown": null,
+    "validation_status": "Valid",
+    "validation_errors": []
+  },
+  {
+    "test_id": "tc_04",
+    "endpoint_id": "ep_02",
+    "field_path": "body.full_name",
+    "rule_hash": "sha256_minishop_v1_create_customer",
+    "test_type": "positive",
+    "title": "Test mẫu bị AI sinh sai schema (chờ Auto-heal hoặc sửa tay)",
+    "prerequisites": [],
+    "request": {
+      "method": "POST",
+      "path": "/api/v1/customers",
+      "headers": { "Content-Type": "application/json" },
+      "query": {},
+      "body": {
+        "full_name": "Sai tên field",
+        "email": "invalid-email"
+      }
+    },
+    "extract_vars": {},
+    "assertions": {
+      "expected_status": 201,
+      "schema_check": true,
+      "business_check": null
+    },
+    "teardown": null,
+    "validation_status": "Invalid Schema",
+    "validation_errors": [
+      "Thiếu trường bắt buộc 'name' trong CreateCustomer",
+      "Trường 'full_name' bị cấm vì additionalProperties=false",
+      "Trường 'email' không đúng format email"
+    ]
+  }
+]

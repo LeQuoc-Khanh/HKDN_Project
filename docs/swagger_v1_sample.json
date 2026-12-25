@@ -1,0 +1,1304 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Mini Shop API Lab",
+    "description": "Practice API testing against a Mini Shop catalog, customers, carts, and orders. Amounts are integers in Vietnamese đồng (VND). With the lab fixture loaded, the examples in each operation support standalone exercises. The operation descriptions also show which response IDs to pass between requests in chains A, B, and C.",
+    "version": "1.0.0"
+  },
+  "paths": {
+    "/api/v1/products": {
+      "get": {
+        "tags": ["Products"],
+        "summary": "List Products",
+        "description": "List products sorted by SKU. Supply `sku` to match one SKU. In chain A, use `MUG-01` and copy `items[0].productId` into Get Product.",
+        "operationId": "listProducts",
+        "parameters": [
+          {
+            "name": "sku",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 40,
+                  "pattern": "^[^\\x00]+$"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Sku"
+            },
+            "examples": {
+              "example": {
+                "summary": "Chain A",
+                "value": "MUG-01"
+              }
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProductList"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected error. Use the X-Request-ID header to find the request in server logs.",
+            "headers": {
+              "X-Request-ID": {
+                "description": "Server-generated request UUID",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/products/{productId}": {
+      "get": {
+        "tags": ["Products"],
+        "summary": "Get Product",
+        "description": "Read a product by UUID. The example is NOTE. In chain A, use the UUID from List Products and copy the returned `productId` into Set Cart Item.",
+        "operationId": "getProduct",
+        "parameters": [
+          {
+            "name": "productId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Productid"
+            },
+            "examples": {
+              "NOTE": {
+                "summary": "NOTE",
+                "value": "00000000-0000-4000-8000-000000000102"
+              },
+              "MUG": {
+                "summary": "MUG",
+                "value": "00000000-0000-4000-8000-000000000101"
+              }
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Product"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected error. Use the X-Request-ID header to find the request in server logs.",
+            "headers": {
+              "X-Request-ID": {
+                "description": "Server-generated request UUID",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/customers": {
+      "post": {
+        "tags": ["Customers"],
+        "summary": "Create Customer",
+        "description": "Create a customer with a unique email. For chain B, supply a fresh email and copy the returned `customerId` into Create Cart.",
+        "operationId": "createCustomer",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateCustomer"
+              },
+              "examples": {
+                "example": {
+                  "summary": "Create a customer",
+                  "value": {
+                    "name": "Minh Le",
+                    "email": "minh.single@example.com"
+                  }
+                }
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "headers": {
+              "Location": {
+                "description": "Path of the new resource",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Customer"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "State or uniqueness conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected error. Use the X-Request-ID header to find the request in server logs.",
+            "headers": {
+              "X-Request-ID": {
+                "description": "Server-generated request UUID",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/customers/{customerId}": {
+      "get": {
+        "tags": ["Customers"],
+        "summary": "Get Customer",
+        "operationId": "getCustomer",
+        "parameters": [
+          {
+            "name": "customerId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Customerid"
+            },
+            "examples": {
+              "LINH": {
+                "summary": "LINH",
+                "value": "00000000-0000-4000-8000-000000000201"
+              }
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Customer"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected error. Use the X-Request-ID header to find the request in server logs.",
+            "headers": {
+              "X-Request-ID": {
+                "description": "Server-generated request UUID",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/carts": {
+      "post": {
+        "tags": ["Carts"],
+        "summary": "Create Cart",
+        "description": "Create an OPEN cart with zero items and zero total. In chain B, use the `customerId` from Create Customer and copy the returned `cartId` into Set Cart Item.",
+        "operationId": "createCart",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateCart"
+              },
+              "examples": {
+                "example": {
+                  "summary": "AN",
+                  "value": {
+                    "customerId": "00000000-0000-4000-8000-000000000202"
+                  }
+                }
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "headers": {
+              "Location": {
+                "description": "Path of the new resource",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Cart"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected error. Use the X-Request-ID header to find the request in server logs.",
+            "headers": {
+              "X-Request-ID": {
+                "description": "Server-generated request UUID",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/carts/{cartId}": {
+      "get": {
+        "tags": ["Carts"],
+        "summary": "Get Cart",
+        "description": "Read an OPEN or CHECKED_OUT cart. In chain A, use the `cartId` from Set Cart Item and verify 2 MUG and 160,000 VND. In chain C, use CHAIN_C_CART, verify 1 MUG and 2 NOTE at 170,000 VND, and copy the returned `cartId` into Create Order.",
+        "operationId": "getCart",
+        "parameters": [
+          {
+            "name": "cartId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Cartid"
+            },
+            "examples": {
+              "SINGLE_GET_CART": {
+                "summary": "SINGLE_GET_CART",
+                "value": "00000000-0000-4000-8000-000000000303"
+              },
+              "CHAIN_C_CART": {
+                "summary": "CHAIN_C_CART",
+                "value": "00000000-0000-4000-8000-000000000302"
+              }
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Cart"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected error. Use the X-Request-ID header to find the request in server logs.",
+            "headers": {
+              "X-Request-ID": {
+                "description": "Server-generated request UUID",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/carts/{cartId}/items/{productId}": {
+      "put": {
+        "tags": ["Carts"],
+        "summary": "Set Cart Item",
+        "description": "Set an absolute quantity. Resending the same request keeps the amount and number of lines the same. In chain A, use CHAIN_A_CART, the `productId` from Get Product, and quantity 2. Copy the returned `cartId` into Get Cart. In chain B, use the `cartId` from Create Cart, product NOTE, and quantity 3. Copy the returned `cartId` into Create Order.",
+        "operationId": "setCartItem",
+        "parameters": [
+          {
+            "name": "cartId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Cartid"
+            },
+            "examples": {
+              "SINGLE_PUT_CART": {
+                "summary": "SINGLE_PUT_CART",
+                "value": "00000000-0000-4000-8000-000000000304"
+              },
+              "CHAIN_A_CART": {
+                "summary": "CHAIN_A_CART",
+                "value": "00000000-0000-4000-8000-000000000301"
+              }
+            }
+          },
+          {
+            "name": "productId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Productid"
+            },
+            "examples": {
+              "NOTE": {
+                "summary": "NOTE",
+                "value": "00000000-0000-4000-8000-000000000102"
+              },
+              "MUG": {
+                "summary": "MUG",
+                "value": "00000000-0000-4000-8000-000000000101"
+              }
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetCartItem"
+              },
+              "examples": {
+                "example": {
+                  "summary": "Set quantity",
+                  "value": {
+                    "quantity": 3
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Cart"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "State or uniqueness conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected error. Use the X-Request-ID header to find the request in server logs.",
+            "headers": {
+              "X-Request-ID": {
+                "description": "Server-generated request UUID",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/orders": {
+      "post": {
+        "tags": ["Orders"],
+        "summary": "Create Order",
+        "description": "Check out a nonempty OPEN cart and place an order. In chain B, use the `cartId` from Set Cart Item and verify PLACED, the customer and cart UUIDs, and 135,000 VND. In chain C, use the `cartId` from Get Cart and copy the returned `orderId` into Cancel Order.",
+        "operationId": "createOrder",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateOrder"
+              },
+              "examples": {
+                "example": {
+                  "summary": "Checkout fixture",
+                  "value": {
+                    "cartId": "00000000-0000-4000-8000-000000000305"
+                  }
+                }
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "headers": {
+              "Location": {
+                "description": "Path of the new resource",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Order"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "State or uniqueness conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected error. Use the X-Request-ID header to find the request in server logs.",
+            "headers": {
+              "X-Request-ID": {
+                "description": "Server-generated request UUID",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/orders/{orderId}": {
+      "get": {
+        "tags": ["Orders"],
+        "summary": "Get Order",
+        "description": "Read an order with the item details and prices captured at checkout. In chain C, use the `orderId` from Cancel Order. Verify CANCELLED, `cancelledAt`, and the same items and 170,000 VND total.",
+        "operationId": "getOrder",
+        "parameters": [
+          {
+            "name": "orderId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Orderid"
+            },
+            "examples": {
+              "SINGLE_READ_ORDER": {
+                "summary": "SINGLE_READ_ORDER",
+                "value": "00000000-0000-4000-8000-000000000401"
+              }
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Order"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected error. Use the X-Request-ID header to find the request in server logs.",
+            "headers": {
+              "X-Request-ID": {
+                "description": "Server-generated request UUID",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/orders/{orderId}/cancel": {
+      "post": {
+        "tags": ["Orders"],
+        "summary": "Cancel Order",
+        "description": "Cancel a PLACED order. Cancellation preserves the items and total. In chain C, use the `orderId` from Create Order and copy the returned `orderId` into Get Order.",
+        "operationId": "cancelOrder",
+        "parameters": [
+          {
+            "name": "orderId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Orderid"
+            },
+            "examples": {
+              "SINGLE_CANCEL_ORDER": {
+                "summary": "SINGLE_CANCEL_ORDER",
+                "value": "00000000-0000-4000-8000-000000000402"
+              }
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Order"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "State or uniqueness conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected error. Use the X-Request-ID header to find the request in server logs.",
+            "headers": {
+              "X-Request-ID": {
+                "description": "Server-generated request UUID",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Cart": {
+        "properties": {
+          "cartId": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Cartid"
+          },
+          "customerId": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Customerid"
+          },
+          "status": {
+            "$ref": "#/components/schemas/CartStatus"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/CartItem"
+            },
+            "type": "array",
+            "title": "Items"
+          },
+          "totalAmount": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Totalamount"
+          },
+          "currency": {
+            "type": "string",
+            "const": "VND",
+            "title": "Currency"
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Createdat"
+          }
+        },
+        "type": "object",
+        "required": [
+          "cartId",
+          "customerId",
+          "status",
+          "items",
+          "totalAmount",
+          "currency",
+          "createdAt"
+        ],
+        "title": "Cart"
+      },
+      "CartItem": {
+        "properties": {
+          "productId": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Productid"
+          },
+          "sku": {
+            "type": "string",
+            "maxLength": 40,
+            "minLength": 1,
+            "title": "Sku"
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 100,
+            "minLength": 1,
+            "pattern": "^[^\\x00]+$",
+            "title": "Name"
+          },
+          "quantity": {
+            "type": "integer",
+            "maximum": 99.0,
+            "minimum": 1.0,
+            "title": "Quantity"
+          },
+          "unitPrice": {
+            "type": "integer",
+            "exclusiveMinimum": 0.0,
+            "title": "Unitprice"
+          },
+          "lineTotal": {
+            "type": "integer",
+            "exclusiveMinimum": 0.0,
+            "title": "Linetotal"
+          }
+        },
+        "type": "object",
+        "required": [
+          "productId",
+          "sku",
+          "name",
+          "quantity",
+          "unitPrice",
+          "lineTotal"
+        ],
+        "title": "CartItem"
+      },
+      "CartStatus": {
+        "type": "string",
+        "enum": ["OPEN", "CHECKED_OUT"],
+        "title": "CartStatus"
+      },
+      "CreateCart": {
+        "properties": {
+          "customerId": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Customerid"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": ["customerId"],
+        "title": "CreateCart"
+      },
+      "CreateCustomer": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "maxLength": 100,
+            "minLength": 1,
+            "pattern": "^[^\\x00]+$",
+            "title": "Name"
+          },
+          "email": {
+            "type": "string",
+            "maxLength": 254,
+            "format": "email",
+            "title": "Email"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": ["name", "email"],
+        "title": "CreateCustomer"
+      },
+      "CreateOrder": {
+        "properties": {
+          "cartId": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Cartid"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": ["cartId"],
+        "title": "CreateOrder"
+      },
+      "Customer": {
+        "properties": {
+          "customerId": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Customerid"
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 100,
+            "minLength": 1,
+            "pattern": "^[^\\x00]+$",
+            "title": "Name"
+          },
+          "email": {
+            "type": "string",
+            "format": "email",
+            "title": "Email"
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Createdat"
+          }
+        },
+        "type": "object",
+        "required": ["customerId", "name", "email", "createdAt"],
+        "title": "Customer"
+      },
+      "Error": {
+        "properties": {
+          "code": {
+            "type": "string",
+            "title": "Code"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          },
+          "details": {
+            "items": {
+              "$ref": "#/components/schemas/ErrorDetail"
+            },
+            "type": "array",
+            "title": "Details"
+          }
+        },
+        "type": "object",
+        "required": ["code", "message", "details"],
+        "title": "Error"
+      },
+      "ErrorDetail": {
+        "properties": {
+          "location": {
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "integer"
+                }
+              ]
+            },
+            "type": "array",
+            "title": "Location"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          }
+        },
+        "type": "object",
+        "required": ["location", "message"],
+        "title": "ErrorDetail"
+      },
+      "ErrorEnvelope": {
+        "properties": {
+          "error": {
+            "$ref": "#/components/schemas/Error"
+          }
+        },
+        "type": "object",
+        "required": ["error"],
+        "title": "ErrorEnvelope"
+      },
+      "Order": {
+        "properties": {
+          "orderId": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Orderid"
+          },
+          "cartId": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Cartid"
+          },
+          "customerId": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Customerid"
+          },
+          "status": {
+            "$ref": "#/components/schemas/OrderStatus"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/OrderItem"
+            },
+            "type": "array",
+            "title": "Items"
+          },
+          "totalAmount": {
+            "type": "integer",
+            "exclusiveMinimum": 0.0,
+            "title": "Totalamount"
+          },
+          "currency": {
+            "type": "string",
+            "const": "VND",
+            "title": "Currency"
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Createdat"
+          },
+          "cancelledAt": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cancelledat"
+          }
+        },
+        "type": "object",
+        "required": [
+          "orderId",
+          "cartId",
+          "customerId",
+          "status",
+          "items",
+          "totalAmount",
+          "currency",
+          "createdAt",
+          "cancelledAt"
+        ],
+        "title": "Order"
+      },
+      "OrderItem": {
+        "properties": {
+          "productId": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Productid"
+          },
+          "sku": {
+            "type": "string",
+            "maxLength": 40,
+            "minLength": 1,
+            "title": "Sku"
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 100,
+            "minLength": 1,
+            "pattern": "^[^\\x00]+$",
+            "title": "Name"
+          },
+          "quantity": {
+            "type": "integer",
+            "maximum": 99.0,
+            "minimum": 1.0,
+            "title": "Quantity"
+          },
+          "unitPrice": {
+            "type": "integer",
+            "exclusiveMinimum": 0.0,
+            "title": "Unitprice"
+          },
+          "lineTotal": {
+            "type": "integer",
+            "exclusiveMinimum": 0.0,
+            "title": "Linetotal"
+          }
+        },
+        "type": "object",
+        "required": [
+          "productId",
+          "sku",
+          "name",
+          "quantity",
+          "unitPrice",
+          "lineTotal"
+        ],
+        "title": "OrderItem",
+        "description": "A snapshot of the item at checkout."
+      },
+      "OrderStatus": {
+        "type": "string",
+        "enum": ["PLACED", "CANCELLED"],
+        "title": "OrderStatus"
+      },
+      "Product": {
+        "properties": {
+          "productId": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Productid"
+          },
+          "sku": {
+            "type": "string",
+            "maxLength": 40,
+            "minLength": 1,
+            "title": "Sku"
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 100,
+            "minLength": 1,
+            "pattern": "^[^\\x00]+$",
+            "title": "Name"
+          },
+          "unitPrice": {
+            "type": "integer",
+            "exclusiveMinimum": 0.0,
+            "title": "Unitprice"
+          },
+          "currency": {
+            "type": "string",
+            "const": "VND",
+            "title": "Currency"
+          }
+        },
+        "type": "object",
+        "required": ["productId", "sku", "name", "unitPrice", "currency"],
+        "title": "Product"
+      },
+      "ProductList": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/Product"
+            },
+            "type": "array",
+            "title": "Items"
+          },
+          "total": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Total"
+          }
+        },
+        "type": "object",
+        "required": ["items", "total"],
+        "title": "ProductList"
+      },
+      "SetCartItem": {
+        "properties": {
+          "quantity": {
+            "type": "integer",
+            "maximum": 99.0,
+            "minimum": 1.0,
+            "title": "Quantity"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": ["quantity"],
+        "title": "SetCartItem"
+      }
+    }
+  }
+}

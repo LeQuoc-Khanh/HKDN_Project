@@ -10,3 +10,4 @@ jsonpath-ng
 openapi-spec-validator
 google-genai
 python-dotenv
+psycopg2-binary
