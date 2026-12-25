@@ -9,6 +9,7 @@ from app.schemas.contracts import (
     TestGenerateRequest,
     TestValidateRequest,
 )
+from app.services import validator
 
 router = APIRouter(prefix="/api/tests", tags=["Tests"])
 
@@ -25,12 +26,22 @@ def generate_tests(payload: TestGenerateRequest, db: Session = Depends(get_db)):
 
 @router.post("/validate", response_model=List[DeclarativeTestSpec])
 def validate_tests(payload: TestValidateRequest, db: Session = Depends(get_db)):
-    # TODO (TV 2 - Backend Core): Gọi app.services.validator.validate_test_cases(...)
-    # và cập nhật trạng thái bằng crud.update_test_validation(...)
-    raise HTTPException(
-        status_code=501,
-        detail="Static Validation Gate chưa được triển khai (TV 2 phụ trách).",
-    )
+    rows = crud.get_test_cases_by_ids(db, payload.test_case_ids)
+    if not rows:
+        raise HTTPException(status_code=404, detail="Không tìm thấy test case nào")
+
+    updated_specs: List[DeclarativeTestSpec] = []
+    for row in rows:
+        endpoint = row.endpoint
+        if not endpoint:
+            continue
+        test_spec = crud.to_declarative_test_spec(row)
+        status, errors = validator.validate_single_test_spec(test_spec, endpoint)
+        updated_row = crud.update_test_validation(db, row.id, status, errors)
+        if updated_row:
+            updated_specs.append(crud.to_declarative_test_spec(updated_row))
+
+    return updated_specs
 
 
 @router.get("", response_model=List[DeclarativeTestSpec])
@@ -60,4 +71,20 @@ def edit_test(
     row = crud.update_test_case(db, test_id, payload)
     if not row:
         raise HTTPException(status_code=404, detail="Test case không tồn tại")
+
+    if row.endpoint:
+        updated_spec = crud.to_declarative_test_spec(row)
+        status, errors = validator.validate_single_test_spec(updated_spec, row.endpoint)
+        row = crud.update_test_validation(db, row.id, status, errors) or row
+
     return crud.to_declarative_test_spec(row)
+
+
+@router.delete("/{test_id}")
+def delete_test(test_id: str, db: Session = Depends(get_db)):
+    row = crud.get_test_case(db, test_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="Test case không tồn tại")
+    db.delete(row)
+    db.commit()
+    return {"deleted": True, "test_id": test_id}

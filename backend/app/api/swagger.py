@@ -9,17 +9,42 @@ from app.schemas.contracts import (
     SwaggerImportRequest,
     SwaggerImportResponse,
 )
+from app.services import parser
 
 router = APIRouter(prefix="/api/swagger", tags=["Swagger"])
 
 
 @router.post("/import", response_model=SwaggerImportResponse)
 def import_swagger(payload: SwaggerImportRequest, db: Session = Depends(get_db)):
-    # TODO (TV 2 - Backend Core): Gọi app.services.parser.parse_swagger(payload)
-    # Sau đó gọi crud.create_swagger_spec(...) và crud.bulk_create_endpoints(...)
-    raise HTTPException(
-        status_code=501,
-        detail="Swagger parser chưa được triển khai (TV 2 phụ trách).",
+    try:
+        raw_spec, parsed_endpoints = parser.parse_swagger(payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    spec_title = (
+        payload.name
+        or raw_spec.get("info", {}).get("title")
+        or "Swagger V1"
+    )
+    spec_version = str(raw_spec.get("info", {}).get("version") or "V1")
+
+    spec_row = crud.create_swagger_spec(
+        db=db,
+        name=spec_title,
+        raw_spec_json=raw_spec,
+        version=spec_version,
+    )
+    endpoint_rows = crud.bulk_create_endpoints(
+        db=db,
+        spec_id=spec_row.id,
+        endpoints=parsed_endpoints,
+    )
+    endpoint_specs = [crud.to_endpoint_spec(r) for r in endpoint_rows]
+
+    return SwaggerImportResponse(
+        spec_id=spec_row.id,
+        endpoints_count=len(endpoint_specs),
+        endpoints=endpoint_specs,
     )
 
 
