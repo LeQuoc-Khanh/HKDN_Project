@@ -7,7 +7,12 @@ load_dotenv()
 class Settings:
     GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "")
     DATABASE_URL: str = os.getenv("DATABASE_URL", "sqlite:///./app.db")
-    TARGET_BACKEND_V1_URL: str = os.getenv("TARGET_BACKEND_V1_URL", "http://localhost:8001")
+    TARGET_BACKEND_V1_URL: str = os.getenv(
+        "TARGET_BACKEND_V1_URL", "https://minishop.ivshcm.com"
+    )
+    SWAGGER_V1_URL: str = os.getenv(
+        "SWAGGER_V1_URL", "https://minishop.ivshcm.com/openapi.json"
+    )
     CORS_ORIGINS: list[str] = [
         "http://localhost:5173",  # Vite default
         "http://127.0.0.1:5173",

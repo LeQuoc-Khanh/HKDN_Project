@@ -1,59 +1,138 @@
 {
-  "spec_id": "spec_v1_001",
-  "endpoints_count": 3,
+  "spec_id": "spec_minishop_v1",
+  "endpoints_count": 4,
   "endpoints": [
     {
       "endpoint_id": "ep_01",
-      "path": "/api/products",
-      "method": "POST",
-      "summary": "Tạo mới sản phẩm",
-      "required_fields": ["name", "price", "stock"],
-      "params_schema": {},
-      "body_schema": {
-        "type": "object",
-        "required": ["name", "price", "stock"],
-        "properties": {
-          "name": { "type": "string", "minLength": 1, "maxLength": 100 },
-          "price": { "type": "number", "minimum": 0 },
-          "stock": { "type": "integer", "minimum": 0 }
+      "path": "/api/v1/products",
+      "method": "GET",
+      "summary": "List Products",
+      "required_fields": [],
+      "params_schema": {
+        "sku": {
+          "in": "query",
+          "required": false,
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "pattern": "^[^\\x00]+$"
         }
       },
+      "body_schema": {},
       "rules": {
-        "name": { "type": "string", "required": true, "minLength": 1, "maxLength": 100 },
-        "price": { "type": "number", "required": true, "minimum": 0 },
-        "stock": { "type": "integer", "required": true, "minimum": 0 }
+        "sku": {
+          "type": "string",
+          "required": false,
+          "minLength": 1,
+          "maxLength": 40,
+          "pattern": "^[^\\x00]+$"
+        }
       },
-      "rule_hash": "sha256_ep01_v1_9a8b7c"
+      "rule_hash": "sha256_minishop_v1_list_products"
     },
     {
       "endpoint_id": "ep_02",
-      "path": "/api/products/{product_id}",
-      "method": "GET",
-      "summary": "Lấy chi tiết sản phẩm theo ID",
-      "required_fields": ["product_id"],
-      "params_schema": {
-        "product_id": { "type": "string", "in": "path", "required": true }
+      "path": "/api/v1/customers",
+      "method": "POST",
+      "summary": "Create Customer",
+      "required_fields": ["name", "email"],
+      "params_schema": {},
+      "body_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "email"],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100,
+            "pattern": "^[^\\x00]+$"
+          },
+          "email": {
+            "type": "string",
+            "format": "email",
+            "maxLength": 254
+          }
+        }
       },
-      "body_schema": {},
       "rules": {
-        "product_id": { "type": "string", "required": true }
+        "name": {
+          "type": "string",
+          "required": true,
+          "minLength": 1,
+          "maxLength": 100,
+          "pattern": "^[^\\x00]+$"
+        },
+        "email": {
+          "type": "string",
+          "required": true,
+          "format": "email",
+          "maxLength": 254
+        }
       },
-      "rule_hash": "sha256_ep02_v1_4d5e6f"
+      "rule_hash": "sha256_minishop_v1_create_customer"
     },
     {
       "endpoint_id": "ep_03",
-      "path": "/api/products/{product_id}",
-      "method": "DELETE",
-      "summary": "Xóa sản phẩm theo ID",
-      "required_fields": ["product_id"],
+      "path": "/api/v1/carts/{cartId}/items/{productId}",
+      "method": "PUT",
+      "summary": "Set Cart Item",
+      "required_fields": ["cartId", "productId", "quantity"],
       "params_schema": {
-        "product_id": { "type": "string", "in": "path", "required": true }
+        "cartId": {
+          "in": "path",
+          "required": true,
+          "type": "string",
+          "format": "uuid"
+        },
+        "productId": {
+          "in": "path",
+          "required": true,
+          "type": "string",
+          "format": "uuid"
+        }
       },
-      "body_schema": {},
+      "body_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["quantity"],
+        "properties": {
+          "quantity": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 99
+          }
+        }
+      },
       "rules": {
-        "product_id": { "type": "string", "required": true }
+        "cartId": { "type": "string", "format": "uuid", "required": true },
+        "productId": { "type": "string", "format": "uuid", "required": true },
+        "quantity": { "type": "integer", "required": true, "minimum": 1, "maximum": 99 }
       },
-      "rule_hash": "sha256_ep03_v1_1a2b3c"
+      "rule_hash": "sha256_minishop_v1_set_cart_item"
+    },
+    {
+      "endpoint_id": "ep_04",
+      "path": "/api/v1/orders",
+      "method": "POST",
+      "summary": "Create Order",
+      "required_fields": ["cartId"],
+      "params_schema": {},
+      "body_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["cartId"],
+        "properties": {
+          "cartId": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
+      "rules": {
+        "cartId": { "type": "string", "format": "uuid", "required": true }
+      },
+      "rule_hash": "sha256_minishop_v1_create_order"
     }
   ]
 }

@@ -1,125 +1,122 @@
 [
   {
     "test_id": "tc_01",
-    "endpoint_id": "ep_01",
-    "field_path": "body.*",
-    "rule_hash": "sha256_ep01_v1_9a8b7c",
+    "endpoint_id": "ep_04",
+    "field_path": "body.cartId",
+    "rule_hash": "sha256_minishop_v1_create_order",
     "test_type": "positive",
-    "title": "Tạo sản phẩm hợp lệ đầy đủ các trường bắt buộc",
+    "title": "Chain B: Tạo đơn hàng hợp lệ từ giỏ hàng OPEN có 3 sản phẩm NOTE",
     "prerequisites": [
       {
-        "action": "POST /auth/login",
+        "action": "POST /api/v1/customers",
         "headers": { "Content-Type": "application/json" },
-        "body": { "username": "admin", "password": "secret" },
-        "extract": { "token": "$.access_token" }
+        "body": {
+          "name": "Minh Le",
+          "email": "chainb_{{timestamp}}@example.com"
+        },
+        "extract": { "customer_id": "$.customerId" }
+      },
+      {
+        "action": "POST /api/v1/carts",
+        "headers": { "Content-Type": "application/json" },
+        "body": { "customerId": "{{customer_id}}" },
+        "extract": { "cart_id": "$.cartId" }
+      },
+      {
+        "action": "PUT /api/v1/carts/{{cart_id}}/items/00000000-0000-4000-8000-000000000102",
+        "headers": { "Content-Type": "application/json" },
+        "body": { "quantity": 3 },
+        "extract": {}
       }
     ],
     "request": {
       "method": "POST",
-      "path": "/api/products",
-      "headers": {
-        "Authorization": "Bearer {{token}}",
-        "Content-Type": "application/json"
-      },
+      "path": "/api/v1/orders",
+      "headers": { "Content-Type": "application/json" },
       "query": {},
-      "body": {
-        "name": "Bàn phím cơ K2",
-        "price": 1500000,
-        "stock": 25
-      }
+      "body": { "cartId": "{{cart_id}}" }
     },
-    "extract_vars": { "created_id": "$.id" },
+    "extract_vars": { "order_id": "$.orderId" },
     "assertions": {
       "expected_status": 201,
       "schema_check": true,
       "business_check": {
         "method": "GET",
-        "path": "/api/products/{{created_id}}",
+        "path": "/api/v1/orders/{{order_id}}",
         "expected_status": 200,
-        "expected_fields": { "name": "Bàn phím cơ K2" }
+        "expected_fields": {
+          "status": "PLACED",
+          "totalAmount": 135000,
+          "currency": "VND"
+        }
       }
     },
     "teardown": {
-      "method": "DELETE",
-      "path": "/api/products/{{created_id}}",
-      "headers": { "Authorization": "Bearer {{token}}" }
+      "method": "POST",
+      "path": "/api/v1/orders/{{order_id}}/cancel",
+      "headers": {}
     },
     "validation_status": "Valid",
     "validation_errors": []
   },
   {
     "test_id": "tc_02",
-    "endpoint_id": "ep_01",
-    "field_path": "body.price",
-    "rule_hash": "sha256_ep01_v1_9a8b7c",
+    "endpoint_id": "ep_03",
+    "field_path": "body.quantity",
+    "rule_hash": "sha256_minishop_v1_set_cart_item",
     "test_type": "boundary",
-    "title": "Biên dưới: Tạo sản phẩm với price = 0",
+    "title": "Biên trên: Set Cart Item với quantity = 99 (giá trị tối đa theo schema)",
     "prerequisites": [
       {
-        "action": "POST /auth/login",
+        "action": "POST /api/v1/carts",
         "headers": { "Content-Type": "application/json" },
-        "body": { "username": "admin", "password": "secret" },
-        "extract": { "token": "$.access_token" }
+        "body": { "customerId": "00000000-0000-4000-8000-000000000202" },
+        "extract": { "cart_id": "$.cartId" }
       }
     ],
     "request": {
-      "method": "POST",
-      "path": "/api/products",
-      "headers": {
-        "Authorization": "Bearer {{token}}",
-        "Content-Type": "application/json"
-      },
+      "method": "PUT",
+      "path": "/api/v1/carts/{{cart_id}}/items/00000000-0000-4000-8000-000000000101",
+      "headers": { "Content-Type": "application/json" },
       "query": {},
-      "body": {
-        "name": "Quà tặng kèm",
-        "price": 0,
-        "stock": 100
-      }
+      "body": { "quantity": 99 }
     },
-    "extract_vars": { "created_id": "$.id" },
+    "extract_vars": {},
     "assertions": {
-      "expected_status": 201,
+      "expected_status": 200,
       "schema_check": true,
       "business_check": {
         "method": "GET",
-        "path": "/api/products/{{created_id}}",
+        "path": "/api/v1/carts/{{cart_id}}",
         "expected_status": 200,
-        "expected_fields": { "price": 0 }
+        "expected_fields": { "status": "OPEN", "currency": "VND" }
       }
     },
-    "teardown": {
-      "method": "DELETE",
-      "path": "/api/products/{{created_id}}",
-      "headers": { "Authorization": "Bearer {{token}}" }
-    },
+    "teardown": null,
     "validation_status": "Warning",
     "validation_errors": [
-      "Giá trị biên price = 0 hợp lệ theo schema nhưng cần xác nhận nghiệp vụ cho phép sản phẩm 0đ"
+      "Giá trị biên quantity = 99 hợp lệ theo schema (max=99) nhưng cần kiểm tra giới hạn tồn kho nghiệp vụ"
     ]
   },
   {
     "test_id": "tc_03",
-    "endpoint_id": "ep_01",
-    "field_path": "body.price",
-    "rule_hash": "sha256_ep01_v1_9a8b7c",
+    "endpoint_id": "ep_03",
+    "field_path": "body.quantity",
+    "rule_hash": "sha256_minishop_v1_set_cart_item",
     "test_type": "negative",
-    "title": "Negative: Tạo sản phẩm với price âm (-50000)",
+    "title": "Negative: Set Cart Item với quantity = 0 (nhỏ hơn minimum = 1)",
     "prerequisites": [],
     "request": {
-      "method": "POST",
-      "path": "/api/products",
+      "method": "PUT",
+      "path": "/api/v1/carts/00000000-0000-4000-8000-000000000304/items/00000000-0000-4000-8000-000000000102",
       "headers": { "Content-Type": "application/json" },
       "query": {},
-      "body": {
-        "name": "Sản phẩm lỗi giá",
-        "price": -50000,
-        "stock": 5
-      }
+      "body": { "quantity": 0 }
     },
     "extract_vars": {},
     "assertions": {
       "expected_status": 422,
-      "schema_check": false,
+      "schema_check": true,
       "business_check": null
     },
     "teardown": null,
@@ -128,19 +125,20 @@
   },
   {
     "test_id": "tc_04",
-    "endpoint_id": "ep_01",
-    "field_path": "body.unknown_field",
-    "rule_hash": "sha256_ep01_v1_9a8b7c",
+    "endpoint_id": "ep_02",
+    "field_path": "body.full_name",
+    "rule_hash": "sha256_minishop_v1_create_customer",
     "test_type": "positive",
     "title": "Test mẫu bị AI sinh sai schema (chờ Auto-heal hoặc sửa tay)",
     "prerequisites": [],
     "request": {
       "method": "POST",
-      "path": "/api/products",
+      "path": "/api/v1/customers",
       "headers": { "Content-Type": "application/json" },
       "query": {},
       "body": {
-        "product_title": "Sai tên trường so với Swagger"
+        "full_name": "Sai tên field",
+        "email": "invalid-email"
       }
     },
     "extract_vars": {},
@@ -152,8 +150,9 @@
     "teardown": null,
     "validation_status": "Invalid Schema",
     "validation_errors": [
-      "Thiếu các trường bắt buộc trong Swagger V1: 'name', 'price', 'stock'",
-      "Trường 'product_title' không tồn tại trong body_schema"
+      "Thiếu trường bắt buộc 'name' trong CreateCustomer",
+      "Trường 'full_name' bị cấm vì additionalProperties=false",
+      "Trường 'email' không đúng format email"
     ]
   }
 ]
