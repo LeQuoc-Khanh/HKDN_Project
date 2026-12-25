@@ -311,3 +311,38 @@ def get_run_logs_by_batch(db: Session, run_batch_id: str) -> List[RunLogModel]:
         .order_by(RunLogModel.executed_at.asc())
         .all()
     )
+
+
+def list_run_batches(db: Session, limit: int = 20) -> List[Dict[str, Any]]:
+    logs = (
+        db.query(RunLogModel)
+        .order_by(RunLogModel.executed_at.desc())
+        .all()
+    )
+    batches: Dict[str, Dict[str, Any]] = {}
+    for log in logs:
+        bid = log.run_batch_id
+        if bid not in batches:
+            spec_id = (
+                log.test_case.endpoint.spec_id
+                if log.test_case and log.test_case.endpoint
+                else None
+            )
+            batches[bid] = {
+                "run_batch_id": bid,
+                "spec_id": spec_id,
+                "total": 0,
+                "passed": 0,
+                "failed": 0,
+                "errors": 0,
+                "executed_at": log.executed_at,
+            }
+        entry = batches[bid]
+        entry["total"] += 1
+        if log.status == "PASS":
+            entry["passed"] += 1
+        elif log.status == "FAIL":
+            entry["failed"] += 1
+        else:
+            entry["errors"] += 1
+    return list(batches.values())[:limit]
