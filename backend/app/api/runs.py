@@ -8,17 +8,40 @@ from app.schemas.contracts import (
     RunExecuteResponse,
     RunSummary,
 )
+from app.services import runner
+
+try:
+    from app.services import coverage
+except ImportError:
+    coverage = None  # type: ignore[assignment]
 
 router = APIRouter(prefix="/api/runs", tags=["Runs"])
 
 
+@router.get("")
+def list_runs(db: Session = Depends(get_db)):
+    return crud.list_run_batches(db)
+
+
 @router.post("/execute", response_model=RunExecuteResponse)
 async def execute_run(payload: RunExecuteRequest, db: Session = Depends(get_db)):
-    # TODO (TV 4 - Test Runner): Gọi app.services.runner.execute_batch(...)
-    # + app.services.coverage.calculate_coverage(...) và lưu crud.bulk_create_run_logs(...)
-    raise HTTPException(
-        status_code=501,
-        detail="Test Runner Engine chưa được triển khai (TV 4 phụ trách).",
+    spec = crud.get_swagger_spec(db, payload.spec_id)
+    if not spec:
+        raise HTTPException(status_code=404, detail="Swagger spec không tồn tại")
+
+    if payload.test_case_ids:
+        test_rows = crud.get_test_cases_by_ids(db, payload.test_case_ids)
+    else:
+        test_rows = crud.list_test_cases(db, spec_id=payload.spec_id)
+
+    if not test_rows:
+        raise HTTPException(status_code=400, detail="Không có test case nào để thực thi")
+
+    return await runner.execute_batch(
+        db=db,
+        spec_id=payload.spec_id,
+        test_rows=test_rows,
+        target_base_url=payload.target_base_url,
     )
 
 
@@ -33,6 +56,18 @@ def get_run_batch(run_batch_id: str, db: Session = Depends(get_db)):
     failed = sum(1 for r in results if r.overall_status == "FAIL")
     errors = sum(1 for r in results if r.overall_status == "ERROR")
 
+    spec_id = None
+    tested_ep_ids = []
+    for log in logs:
+        if log.test_case and log.test_case.endpoint:
+            spec_id = log.test_case.endpoint.spec_id
+            tested_ep_ids.append(log.test_case.endpoint_id)
+
+    ep_cov, method_cov = (0.0, 0.0)
+    if spec_id and coverage is not None:
+        all_eps = crud.get_endpoints_by_spec(db, spec_id)
+        ep_cov, method_cov = coverage.calculate_coverage(all_eps, tested_ep_ids)
+
     return RunExecuteResponse(
         run_batch_id=run_batch_id,
         summary=RunSummary(
@@ -40,8 +75,8 @@ def get_run_batch(run_batch_id: str, db: Session = Depends(get_db)):
             passed=passed,
             failed=failed,
             errors=errors,
-            endpoint_coverage_pct=0.0,
-            method_coverage_pct=0.0,
+            endpoint_coverage_pct=ep_cov,
+            method_coverage_pct=method_cov,
         ),
         results=results,
     )
