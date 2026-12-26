@@ -52,6 +52,14 @@ class BusinessCheckSpec(BaseModel):
 class AssertionsSpec(BaseModel):
     expected_status: int
     schema_check: bool = True
+    expected_headers: Dict[str, str] = Field(
+        default_factory=dict,
+        description="Kiểm tra header của response chính, vd {'Location': '__not_null__'} cho HTTP 201",
+    )
+    expected_body_fields: Dict[str, Any] = Field(
+        default_factory=dict,
+        description="Kiểm tra field trên body response chính, vd {'error.code': 'CART_EMPTY'}",
+    )
     business_check: Optional[BusinessCheckSpec] = None
 
 
@@ -70,6 +78,18 @@ class DeclarativeTestSpec(BaseModel):
 
     test_id: str
     endpoint_id: str
+    stable_key: Optional[str] = Field(
+        default=None,
+        description="Mã định danh ổn định xuyên suốt V1 -> V2, vd 'createOrder::positive::body.cartId'",
+    )
+    operation_id: Optional[str] = Field(
+        default=None,
+        description="operationId từ OpenAPI để map V1 -> V2",
+    )
+    requirement_id: Optional[str] = Field(
+        default=None,
+        description="Mã yêu cầu SRS, vd 'FR-08', 'D06', 'API-01'",
+    )
     field_path: str = Field(..., description="Đường dẫn field đang test, ví dụ: 'body.price'")
     rule_hash: str = Field(..., description="Hash khớp với EndpointSpec.rule_hash")
     test_type: TestType
@@ -111,12 +131,21 @@ class ExecutionTiers(BaseModel):
     business_state: BusinessStateTier
 
 
+FailureCategory = Literal[
+    "NONE",
+    "SETUP_ERROR",
+    "UNEXPECTED_FAILURE",
+    "INTENTIONAL_INCOMPATIBILITY",
+]
+
+
 class ExecutionResult(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     run_batch_id: str
     test_id: str
     overall_status: Literal["PASS", "FAIL", "ERROR"]
+    failure_category: FailureCategory = "NONE"
     tiers: ExecutionTiers
     teardown_status: Literal["CLEANED", "SKIPPED", "FAILED"] = "SKIPPED"
     latency_ms: int = 0
@@ -142,6 +171,11 @@ class SwaggerImportResponse(BaseModel):
 class TestGenerateRequest(BaseModel):
     spec_id: str
     endpoint_ids: List[str] = Field(default_factory=list)
+    replace_existing: bool = True
+
+
+class TestBulkDeleteRequest(BaseModel):
+    test_case_ids: List[str]
 
 
 class TestValidateRequest(BaseModel):
@@ -159,6 +193,8 @@ class RunSummary(BaseModel):
     passed: int
     failed: int
     errors: int
+    setup_errors: int = 0
+    executable_test_rate_pct: float = 0.0
     endpoint_coverage_pct: float
     method_coverage_pct: float
 

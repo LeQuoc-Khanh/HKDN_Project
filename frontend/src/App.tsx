@@ -171,6 +171,17 @@ export default function App() {
     }
   };
 
+  const handleBulkDeleteTests = async (ids: string[]) => {
+    try {
+      const res = await api.bulkDeleteTests(ids);
+      const idSet = new Set(ids);
+      setTests((prev) => prev.filter((t) => !idSet.has(t.test_id)));
+      notify(`Đã xóa ${res.deleted_count} test cases.`);
+    } catch (err: any) {
+      setErrorMsg(err?.message || "Xóa hàng loạt thất bại");
+    }
+  };
+
   const handleRunTests = async (testIds: string[]) => {
     if (!activeSpecId) return;
     setRunning(true);
@@ -375,6 +386,7 @@ export default function App() {
               onValidateTests={handleValidateTests}
               onUpdateTest={handleUpdateTest}
               onDeleteTest={handleDeleteTest}
+              onBulkDeleteTests={handleBulkDeleteTests}
               onRunTests={handleRunTests}
             />
           )}

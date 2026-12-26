@@ -88,6 +88,12 @@ export const api = {
       method: "DELETE",
     }),
 
+  bulkDeleteTests: (testCaseIds: string[]) =>
+    request<{ deleted_count: number }>("/api/tests/bulk-delete", {
+      method: "POST",
+      body: JSON.stringify({ test_case_ids: testCaseIds }),
+    }),
+
   listRuns: () => request<RunBatchSummary[]>("/api/runs"),
 
   executeRun: (payload: {

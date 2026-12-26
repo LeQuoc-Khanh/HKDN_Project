@@ -15,6 +15,7 @@ from app.schemas.contracts import (
     BusinessStateTier,
     ExecutionResult,
     ExecutionTiers,
+    FailureCategory,
     HttpStatusTier,
     ResponseSchemaTier,
     RunExecuteResponse,
@@ -85,6 +86,19 @@ def _safe_json(resp: httpx.Response) -> Any:
         return resp.text
 
 
+def _has_unresolved_vars(obj: Any) -> List[str]:
+    found: List[str] = []
+    if isinstance(obj, str):
+        found.extend(TEMPLATE_RE.findall(obj))
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            found.extend(_has_unresolved_vars(v))
+    elif isinstance(obj, list):
+        for item in obj:
+            found.extend(_has_unresolved_vars(item))
+    return sorted(set(found))
+
+
 async def execute_single_test(
     client: httpx.AsyncClient,
     base_url: str,
@@ -122,13 +136,27 @@ async def execute_single_test(
                     test_id=test_row.id,
                     expected_status=test_spec.assertions.expected_status,
                     message=str(exc),
+                    failure_category="SETUP_ERROR",
                 )
 
             p_path = str(render_template(p_raw_path, ctx))
             p_headers = render_template(step.headers or {}, ctx)
             p_body = render_template(step.body, ctx)
-            p_url = f"{base_url.rstrip('/')}/{p_path.lstrip('/')}"
 
+            unresolved_p = _has_unresolved_vars({"path": p_path, "body": p_body})
+            if unresolved_p:
+                return _error_result(
+                    run_batch_id=run_batch_id,
+                    test_id=test_row.id,
+                    expected_status=test_spec.assertions.expected_status,
+                    message=(
+                        f"SETUP_ERROR: Prerequisite #{idx + 1} ({p_method} {p_path}) "
+                        f"thiếu biến động chưa được trích xuất: {', '.join(unresolved_p)}"
+                    ),
+                    failure_category="SETUP_ERROR",
+                )
+
+            p_url = f"{base_url.rstrip('/')}/{p_path.lstrip('/')}"
             try:
                 p_resp = await client.request(
                     p_method,
@@ -141,7 +169,8 @@ async def execute_single_test(
                     run_batch_id=run_batch_id,
                     test_id=test_row.id,
                     expected_status=test_spec.assertions.expected_status,
-                    message=f"Prerequisite #{idx + 1} ({p_method} {p_path}) lỗi mạng: {exc}",
+                    message=f"SETUP_ERROR: Prerequisite #{idx + 1} ({p_method} {p_path}) lỗi mạng: {exc}",
+                    failure_category="SETUP_ERROR",
                 )
 
             p_json = _safe_json(p_resp)
@@ -151,8 +180,10 @@ async def execute_single_test(
                     test_id=test_row.id,
                     expected_status=test_spec.assertions.expected_status,
                     message=(
-                        f"Prerequisite #{idx + 1} ({p_method} {p_path}) thất bại với HTTP {p_resp.status_code}"
+                        f"SETUP_ERROR: Prerequisite #{idx + 1} ({p_method} {p_path}) "
+                        f"thất bại với HTTP {p_resp.status_code}"
                     ),
+                    failure_category="SETUP_ERROR",
                     request_sent={"method": p_method, "url": p_url, "body": p_body},
                     response_received={"status_code": p_resp.status_code, "body": p_json},
                 )
@@ -167,8 +198,22 @@ async def execute_single_test(
         req_headers = render_template(test_spec.request.headers or {}, ctx)
         req_query = render_template(test_spec.request.query or {}, ctx)
         req_body = render_template(test_spec.request.body, ctx)
-        req_url = f"{base_url.rstrip('/')}/{req_path.lstrip('/')}"
 
+        unresolved_req = _has_unresolved_vars(
+            {"path": req_path, "query": req_query, "body": req_body}
+        )
+        if unresolved_req:
+            return _error_result(
+                run_batch_id=run_batch_id,
+                test_id=test_row.id,
+                expected_status=test_spec.assertions.expected_status,
+                message=(
+                    f"SETUP_ERROR: Request chính còn biến chưa được trích xuất: {', '.join(unresolved_req)}"
+                ),
+                failure_category="SETUP_ERROR",
+            )
+
+        req_url = f"{base_url.rstrip('/')}/{req_path.lstrip('/')}"
         request_sent = {
             "method": test_spec.request.method,
             "url": req_url,
@@ -193,15 +238,17 @@ async def execute_single_test(
                 test_id=test_row.id,
                 expected_status=test_spec.assertions.expected_status,
                 message=f"Lỗi kết nối tới Backend V1: {exc}",
+                failure_category="SETUP_ERROR",
                 latency_ms=latency_ms,
                 request_sent=request_sent,
             )
 
         latency_ms = int((time.perf_counter() - started) * 1000)
         resp_body = _safe_json(resp)
+        resp_headers = dict(resp.headers)
         response_received = {
             "status_code": resp.status_code,
-            "headers": dict(resp.headers),
+            "headers": resp_headers,
             "body": resp_body,
         }
 
@@ -223,6 +270,18 @@ async def execute_single_test(
             schema_check=test_spec.assertions.schema_check,
         )
 
+        has_main_checks = bool(
+            test_spec.assertions.expected_headers or test_spec.assertions.expected_body_fields
+        )
+        main_check_errors = assertions.evaluate_main_response_checks(
+            actual_headers=resp_headers,
+            actual_body=resp_body,
+            expected_headers=test_spec.assertions.expected_headers,
+            expected_body_fields=test_spec.assertions.expected_body_fields,
+            ctx=ctx,
+            render_fn=render_template,
+        )
+
         skip_tier3 = None
         if not tier1.passed and test_spec.assertions.business_check is not None:
             skip_tier3 = (
@@ -237,11 +296,13 @@ async def execute_single_test(
             ctx=ctx,
             render_fn=render_template,
             skip_reason=skip_tier3,
+            main_check_errors=main_check_errors,
+            has_main_checks=has_main_checks,
         )
 
-        overall_status = (
-            "PASS" if (tier1.passed and tier2.passed and tier3.passed) else "FAIL"
-        )
+        passed_all = tier1.passed and tier2.passed and tier3.passed
+        overall_status = "PASS" if passed_all else "FAIL"
+        failure_category: FailureCategory = "NONE" if passed_all else "UNEXPECTED_FAILURE"
 
     finally:
         # 4. Always run Teardown cleanup if configured & variables resolved
@@ -264,6 +325,7 @@ async def execute_single_test(
         run_batch_id=run_batch_id,
         test_id=test_row.id,
         overall_status=overall_status,  # type: ignore[arg-type]
+        failure_category=failure_category,
         tiers=ExecutionTiers(
             http_status=tier1,
             response_schema=tier2,
@@ -281,6 +343,7 @@ def _error_result(
     test_id: str,
     expected_status: int,
     message: str,
+    failure_category: FailureCategory = "SETUP_ERROR",
     latency_ms: int = 0,
     request_sent: Optional[Dict[str, Any]] = None,
     response_received: Optional[Dict[str, Any]] = None,
@@ -289,6 +352,7 @@ def _error_result(
         run_batch_id=run_batch_id,
         test_id=test_id,
         overall_status="ERROR",
+        failure_category=failure_category,
         tiers=ExecutionTiers(
             http_status=HttpStatusTier(passed=False, expected=expected_status, actual=None),
             response_schema=ResponseSchemaTier(passed=False, errors=[message]),
@@ -334,17 +398,22 @@ async def execute_batch(
     else:
         ep_cov, method_cov = (0.0, 0.0)
 
+    total = len(results)
     passed = sum(1 for r in results if r.overall_status == "PASS")
     failed = sum(1 for r in results if r.overall_status == "FAIL")
     errors = sum(1 for r in results if r.overall_status == "ERROR")
+    setup_errors = sum(1 for r in results if r.failure_category == "SETUP_ERROR")
+    executable_rate = round(((total - setup_errors) / total) * 100.0, 1) if total else 0.0
 
     return RunExecuteResponse(
         run_batch_id=run_batch_id,
         summary=RunSummary(
-            total=len(results),
+            total=total,
             passed=passed,
             failed=failed,
             errors=errors,
+            setup_errors=setup_errors,
+            executable_test_rate_pct=executable_rate,
             endpoint_coverage_pct=ep_cov,
             method_coverage_pct=method_cov,
         ),

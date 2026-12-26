@@ -1,4 +1,5 @@
 import type {
+  FailureCategory,
   HttpMethod,
   OverallStatus,
   TeardownStatus,
@@ -94,6 +95,37 @@ export function TeardownBadge({ status }: { status: TeardownStatus }) {
       className={`inline-flex items-center rounded border px-2 py-0.5 text-[11px] font-medium ${TEARDOWN_STYLES[status]}`}
     >
       {status}
+    </span>
+  );
+}
+
+const FAILURE_CATEGORY_STYLES: Record<
+  Exclude<FailureCategory, "NONE">,
+  { cls: string; label: string }
+> = {
+  SETUP_ERROR: {
+    cls: "bg-amber-100 text-amber-800 border-amber-300",
+    label: "SETUP ERROR",
+  },
+  UNEXPECTED_FAILURE: {
+    cls: "bg-rose-50 text-rose-700 border-rose-200",
+    label: "UNEXPECTED FAIL",
+  },
+  INTENTIONAL_INCOMPATIBILITY: {
+    cls: "bg-violet-50 text-violet-700 border-violet-200",
+    label: "BREAKING CHANGE",
+  },
+};
+
+export function FailureCategoryBadge({ category }: { category?: FailureCategory }) {
+  if (!category || category === "NONE") return null;
+  const cfg = FAILURE_CATEGORY_STYLES[category];
+  if (!cfg) return null;
+  return (
+    <span
+      className={`inline-flex items-center rounded border px-2 py-0.5 text-[10px] font-bold tracking-wide ${cfg.cls}`}
+    >
+      {cfg.label}
     </span>
   );
 }

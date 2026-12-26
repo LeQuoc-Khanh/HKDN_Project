@@ -10,6 +10,8 @@ from app.schemas.contracts import (
     ResponseSchemaTier,
 )
 
+_MISSING = object()
+
 
 def evaluate_http_status(expected: int, actual: Optional[int]) -> HttpStatusTier:
     return HttpStatusTier(
@@ -60,7 +62,38 @@ def _lookup_field(data: Any, dotted_key: str) -> Any:
     return current
 
 
-_MISSING = object()
+def evaluate_main_response_checks(
+    actual_headers: Dict[str, str],
+    actual_body: Any,
+    expected_headers: Dict[str, str],
+    expected_body_fields: Dict[str, Any],
+    ctx: Dict[str, Any],
+    render_fn: Callable[[Any, Dict[str, Any]], Any],
+) -> List[str]:
+    """Verify SRS main-response assertions such as Location header (201) and error.code (4xx)."""
+    errors: List[str] = []
+    lower_headers = {k.lower(): v for k, v in (actual_headers or {}).items()}
+
+    for h_key, h_exp in (expected_headers or {}).items():
+        rendered_exp = render_fn(h_exp, ctx)
+        actual_val = lower_headers.get(h_key.lower())
+        if actual_val is None or actual_val == "":
+            errors.append(f"Thiếu header bắt buộc '{h_key}'")
+        elif rendered_exp != "__not_null__" and actual_val != str(rendered_exp):
+            errors.append(f"Header '{h_key}'={actual_val!r} != kỳ vọng {rendered_exp!r}")
+
+    for field_key, f_exp in (expected_body_fields or {}).items():
+        rendered_exp = render_fn(f_exp, ctx)
+        actual_val = _lookup_field(actual_body, field_key)
+        if actual_val is _MISSING:
+            errors.append(f"Response thiếu trường '{field_key}'")
+        elif rendered_exp == "__not_null__":
+            if actual_val is None:
+                errors.append(f"Response '{field_key}' là null (kỳ vọng khác null)")
+        elif actual_val != rendered_exp:
+            errors.append(f"Response '{field_key}'={actual_val!r} != kỳ vọng {rendered_exp!r}")
+
+    return errors
 
 
 async def evaluate_business_state(
@@ -70,15 +103,32 @@ async def evaluate_business_state(
     ctx: Dict[str, Any],
     render_fn: Callable[[Any, Dict[str, Any]], Any],
     skip_reason: Optional[str] = None,
+    main_check_errors: Optional[List[str]] = None,
+    has_main_checks: bool = False,
 ) -> BusinessStateTier:
+    main_errs = main_check_errors or []
+
     if business_check is None:
+        if main_errs:
+            return BusinessStateTier(
+                passed=False,
+                detail=f"Lệch dữ liệu response chính: {'; '.join(main_errs)}",
+            )
+        if has_main_checks:
+            return BusinessStateTier(
+                passed=True,
+                detail="Khớp toàn bộ expected_headers & expected_body_fields (SRS contract)",
+            )
         return BusinessStateTier(
             passed=True,
             detail="Không yêu cầu bước đối chiếu Business State bổ sung",
         )
 
     if skip_reason:
-        return BusinessStateTier(passed=False, detail=skip_reason)
+        detail = skip_reason
+        if main_errs:
+            detail = f"{detail} | Lỗi response chính: {'; '.join(main_errs)}"
+        return BusinessStateTier(passed=False, detail=detail)
 
     rendered_path = str(render_fn(business_check.path, ctx))
     if "{{" in rendered_path:
@@ -111,7 +161,7 @@ async def evaluate_business_state(
         resp_json = None
 
     expected_fields = render_fn(business_check.expected_fields or {}, ctx)
-    mismatches: List[str] = []
+    mismatches: List[str] = list(main_errs)
     if isinstance(expected_fields, dict):
         for key, expected_val in expected_fields.items():
             actual_val = _lookup_field(resp_json, key)

@@ -52,9 +52,12 @@ def get_run_batch(run_batch_id: str, db: Session = Depends(get_db)):
         raise HTTPException(status_code=404, detail="Run batch không tồn tại")
 
     results = [crud.to_execution_result(log) for log in logs]
+    total = len(results)
     passed = sum(1 for r in results if r.overall_status == "PASS")
     failed = sum(1 for r in results if r.overall_status == "FAIL")
     errors = sum(1 for r in results if r.overall_status == "ERROR")
+    setup_errors = sum(1 for r in results if r.failure_category == "SETUP_ERROR")
+    executable_rate = round(((total - setup_errors) / total) * 100.0, 1) if total else 0.0
 
     spec_id = None
     tested_ep_ids = []
@@ -71,10 +74,12 @@ def get_run_batch(run_batch_id: str, db: Session = Depends(get_db)):
     return RunExecuteResponse(
         run_batch_id=run_batch_id,
         summary=RunSummary(
-            total=len(results),
+            total=total,
             passed=passed,
             failed=failed,
             errors=errors,
+            setup_errors=setup_errors,
+            executable_test_rate_pct=executable_rate,
             endpoint_coverage_pct=ep_cov,
             method_coverage_pct=method_cov,
         ),

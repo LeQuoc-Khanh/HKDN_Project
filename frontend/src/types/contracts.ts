@@ -2,6 +2,11 @@ export type HttpMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 export type ValidationStatus = "Valid" | "Warning" | "Invalid Schema";
 export type TestType = "positive" | "negative" | "boundary";
 export type OverallStatus = "PASS" | "FAIL" | "ERROR";
+export type FailureCategory =
+  | "NONE"
+  | "SETUP_ERROR"
+  | "UNEXPECTED_FAILURE"
+  | "INTENTIONAL_INCOMPATIBILITY";
 export type TeardownStatus = "CLEANED" | "SKIPPED" | "FAILED";
 
 export interface SwaggerSpecSummary {
@@ -54,6 +59,8 @@ export interface BusinessCheckSpec {
 export interface AssertionsSpec {
   expected_status: number;
   schema_check: boolean;
+  expected_headers?: Record<string, string>;
+  expected_body_fields?: Record<string, any>;
   business_check: BusinessCheckSpec | null;
 }
 
@@ -66,6 +73,9 @@ export interface TeardownSpec {
 export interface DeclarativeTestSpec {
   test_id: string;
   endpoint_id: string;
+  stable_key?: string | null;
+  operation_id?: string | null;
+  requirement_id?: string | null;
   field_path: string;
   rule_hash: string;
   test_type: TestType;
@@ -105,6 +115,7 @@ export interface ExecutionResult {
   run_batch_id: string;
   test_id: string;
   overall_status: OverallStatus;
+  failure_category?: FailureCategory;
   tiers: ExecutionTiers;
   teardown_status: TeardownStatus;
   latency_ms: number;
@@ -117,6 +128,8 @@ export interface RunSummary {
   passed: number;
   failed: number;
   errors: number;
+  setup_errors?: number;
+  executable_test_rate_pct?: number;
   endpoint_coverage_pct: number;
   method_coverage_pct: number;
 }

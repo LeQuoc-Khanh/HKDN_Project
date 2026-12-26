@@ -6,6 +6,7 @@ from app.db import crud
 from app.db.database import get_db
 from app.schemas.contracts import (
     DeclarativeTestSpec,
+    TestBulkDeleteRequest,
     TestGenerateRequest,
     TestValidateRequest,
 )
@@ -32,6 +33,10 @@ def generate_tests(payload: TestGenerateRequest, db: Session = Depends(get_db)):
         target_endpoints=target_endpoints,
         all_spec_endpoints=all_endpoints,
     )
+    if payload.replace_existing:
+        crud.delete_test_cases_by_endpoint_ids(
+            db, [ep.id for ep in target_endpoints]
+        )
     saved_rows = crud.bulk_create_test_cases(db, generated)
     return [crud.to_declarative_test_spec(r) for r in saved_rows]
 
@@ -91,6 +96,12 @@ def edit_test(
         row = crud.update_test_validation(db, row.id, status, errors) or row
 
     return crud.to_declarative_test_spec(row)
+
+
+@router.post("/bulk-delete")
+def bulk_delete_tests(payload: TestBulkDeleteRequest, db: Session = Depends(get_db)):
+    deleted_count = crud.delete_test_cases_by_ids(db, payload.test_case_ids)
+    return {"deleted_count": deleted_count}
 
 
 @router.delete("/{test_id}")

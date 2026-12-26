@@ -8,7 +8,11 @@ import {
   Play,
   XCircle,
 } from "lucide-react";
-import { RunStatusBadge, TeardownBadge } from "../components/Badges";
+import {
+  FailureCategoryBadge,
+  RunStatusBadge,
+  TeardownBadge,
+} from "../components/Badges";
 import type {
   DeclarativeTestSpec,
   RunBatchSummary,
@@ -105,7 +109,7 @@ export function ExecutionDashboardPage({
 
       {/* KPI & Coverage Cards */}
       {summary ? (
-        <div className="grid grid-cols-2 gap-3 lg:grid-cols-6">
+        <div className="grid grid-cols-2 gap-3 lg:grid-cols-7">
           <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
             <div className="text-xs text-slate-500">Total Executed</div>
             <div className="mt-1 text-2xl font-bold text-slate-900">{summary.total}</div>
@@ -115,12 +119,30 @@ export function ExecutionDashboardPage({
             <div className="mt-1 text-2xl font-bold text-emerald-800">{summary.passed}</div>
           </div>
           <div className="rounded-xl border border-rose-200 bg-rose-50/50 p-4 shadow-xs">
-            <div className="text-xs text-rose-700">Failed</div>
+            <div className="text-xs text-rose-700">Unexpected Fail</div>
             <div className="mt-1 text-2xl font-bold text-rose-800">{summary.failed}</div>
           </div>
-          <div className="rounded-xl border border-slate-200 bg-slate-100/60 p-4 shadow-xs">
-            <div className="text-xs text-slate-600">Errors</div>
-            <div className="mt-1 text-2xl font-bold text-slate-800">{summary.errors}</div>
+          <div className="rounded-xl border border-amber-200 bg-amber-50/60 p-4 shadow-xs">
+            <div className="text-xs text-amber-800">Setup Errors</div>
+            <div className="mt-1 text-2xl font-bold text-amber-900">
+              {summary.setup_errors ?? summary.errors}
+            </div>
+          </div>
+          <div className="rounded-xl border border-teal-200 bg-white p-4 shadow-xs">
+            <div className="flex items-center justify-between text-xs text-teal-700">
+              <span>Executable Rate</span>
+              <span className="font-bold">
+                {summary.executable_test_rate_pct ?? 0}%
+              </span>
+            </div>
+            <div className="mt-2.5 h-2 w-full overflow-hidden rounded-full bg-teal-100">
+              <div
+                className="h-full rounded-full bg-teal-600 transition-all"
+                style={{
+                  width: `${Math.min(100, summary.executable_test_rate_pct ?? 0)}%`,
+                }}
+              />
+            </div>
           </div>
           <div className="rounded-xl border border-indigo-200 bg-white p-4 shadow-xs">
             <div className="flex items-center justify-between text-xs text-indigo-700">
@@ -183,6 +205,7 @@ export function ExecutionDashboardPage({
                         <ChevronRight className="h-4 w-4 shrink-0 text-slate-400" />
                       )}
                       <RunStatusBadge status={res.overall_status} />
+                      <FailureCategoryBadge category={res.failure_category} />
                       <div className="min-w-0">
                         <div className="truncate font-semibold text-slate-900">
                           {tc?.title || res.test_id}

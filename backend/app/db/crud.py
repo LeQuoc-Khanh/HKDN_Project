@@ -69,10 +69,17 @@ def to_execution_result(model: RunLogModel) -> ExecutionResult:
         actual_status = model.response_received.get("status_code")
         tier_meta = model.response_received.get("_tier_meta", {})
 
+    default_failure_cat = (
+        "NONE"
+        if model.status == "PASS"
+        else ("SETUP_ERROR" if model.status == "ERROR" else "UNEXPECTED_FAILURE")
+    )
+
     return ExecutionResult(
         run_batch_id=model.run_batch_id,
         test_id=model.test_case_id,
         overall_status=model.status,
+        failure_category=tier_meta.get("failure_category", default_failure_cat),
         tiers=ExecutionTiers(
             http_status=HttpStatusTier(
                 passed=bool(model.status_check),
@@ -229,6 +236,34 @@ def get_test_cases_by_ids(db: Session, test_case_ids: List[str]) -> List[TestCas
     return db.query(TestCaseModel).filter(TestCaseModel.id.in_(test_case_ids)).all()
 
 
+def delete_test_cases_by_endpoint_ids(db: Session, endpoint_ids: List[str]) -> int:
+    if not endpoint_ids:
+        return 0
+    rows = (
+        db.query(TestCaseModel)
+        .filter(TestCaseModel.endpoint_id.in_(endpoint_ids))
+        .all()
+    )
+    for row in rows:
+        db.delete(row)
+    db.commit()
+    return len(rows)
+
+
+def delete_test_cases_by_ids(db: Session, test_case_ids: List[str]) -> int:
+    if not test_case_ids:
+        return 0
+    rows = (
+        db.query(TestCaseModel)
+        .filter(TestCaseModel.id.in_(test_case_ids))
+        .all()
+    )
+    for row in rows:
+        db.delete(row)
+    db.commit()
+    return len(rows)
+
+
 def update_test_case(
     db: Session,
     test_id: str,
@@ -283,6 +318,7 @@ def bulk_create_run_logs(
         response_payload["_tier_meta"] = {
             "schema_errors": res.tiers.response_schema.errors,
             "business_detail": res.tiers.business_state.detail,
+            "failure_category": res.failure_category,
         }
         row = RunLogModel(
             run_batch_id=res.run_batch_id,
