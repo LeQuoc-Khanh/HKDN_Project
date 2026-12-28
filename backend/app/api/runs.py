@@ -1,6 +1,11 @@
+import os
+from typing import Literal
+
+from pydantic import BaseModel, HttpUrl, TypeAdapter, ValidationError
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
 from app.db import crud
 from app.db.database import get_db
 from app.schemas.contracts import (
@@ -42,6 +47,80 @@ async def execute_run(payload: RunExecuteRequest, db: Session = Depends(get_db))
         spec_id=payload.spec_id,
         test_rows=test_rows,
         target_base_url=payload.target_base_url,
+    )
+
+
+class RegressionComparison(BaseModel):
+    test_id: str
+    stable_key: str | None
+    v1: str
+    v2: str
+    outcome: Literal["REGRESSION", "RECOVERED", "UNCHANGED", "INCONCLUSIVE"]
+
+
+class RegressionResponse(RunExecuteResponse):
+    baseline_batch_id: str
+    comparisons: list[RegressionComparison]
+
+
+def _outcome(before: str, after: str) -> str:
+    if "ERROR" in (before, after):
+        return "INCONCLUSIVE"
+    if before == after:
+        return "UNCHANGED"
+    return "REGRESSION" if before == "PASS" else "RECOVERED"
+
+
+@router.post("/regression/{baseline_batch_id}", response_model=RegressionResponse)
+async def run_regression(baseline_batch_id: str, db: Session = Depends(get_db)):
+    """Replay a recorded V1 batch on TARGET_BACKEND_V2_URL using the V1 assertions."""
+    if baseline_batch_id.startswith("batch_v2_"):
+        raise HTTPException(409, "Select a V1 baseline, not a V2 regression run")
+    logs = crud.get_run_logs_by_batch(db, baseline_batch_id)
+    if not logs:
+        raise HTTPException(404, "V1 batch not found")
+
+    urls = TypeAdapter(HttpUrl)
+    try:
+        target = urls.validate_python(os.getenv("TARGET_BACKEND_V2_URL", "").strip())
+        source = urls.validate_python(settings.TARGET_BACKEND_V1_URL)
+    except ValidationError:
+        raise HTTPException(503, "Configure valid V1 and V2 backend URLs") from None
+    v1 = str(source).rstrip("/")
+    v2 = str(target).rstrip("/")
+    if (v1 == v2 or target.username or target.password
+            or target.query is not None or target.fragment is not None):
+        raise HTTPException(503, "Configure a distinct V2 base URL without credentials or query")
+
+    baseline = {}
+    rows = []
+    for log in logs:
+        row = log.test_case
+        if not row or not row.endpoint or row.id in baseline:
+            raise HTTPException(409, "Missing or duplicate baseline test")
+        if rows and row.endpoint.spec_id != rows[0].endpoint.spec_id:
+            raise HTTPException(409, "Baseline contains multiple specifications")
+        url = (log.request_sent or {}).get("url")
+        if (url and not url.startswith(v1 + "/")) or (not url and log.status != "ERROR"):
+            raise HTTPException(409, "Batch does not match the configured V1 backend")
+        if row.updated_at and row.updated_at > log.executed_at:
+            raise HTTPException(409, "Test changed since V1 run. Run a new baseline first")
+        baseline[row.id] = (log.status, row.spec_json.get("stable_key"))
+        rows.append(row)
+
+    batch = await runner.execute_batch(
+        db=db, spec_id=rows[0].endpoint.spec_id, test_rows=rows, target_base_url=v2,
+        baseline_batch_id=baseline_batch_id,
+    )
+    comparisons = []
+    for result in batch.results:
+        before, key = baseline[result.test_id]
+        comparisons.append(RegressionComparison(
+            test_id=result.test_id, stable_key=key, v1=before, v2=result.overall_status,
+            outcome=_outcome(before, result.overall_status),
+        ))
+    return RegressionResponse(
+        **batch.model_dump(), baseline_batch_id=baseline_batch_id, comparisons=comparisons
     )
 
 

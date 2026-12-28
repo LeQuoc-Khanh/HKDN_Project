@@ -370,15 +370,19 @@ async def execute_batch(
     spec_id: str,
     test_rows: List[TestCaseModel],
     target_base_url: Optional[str] = None,
+    *,
+    baseline_batch_id: Optional[str] = None,
 ) -> RunExecuteResponse:
     base_url = (target_base_url or settings.TARGET_BACKEND_V1_URL).strip()
-    run_batch_id = f"batch_{uuid.uuid4().hex[:12]}"
+    regression = baseline_batch_id is not None
+    prefix = "batch_v2" if regression else "batch"
+    run_batch_id = f"{prefix}_{uuid.uuid4().hex[:12]}"
 
     results: List[ExecutionResult] = []
     async with httpx.AsyncClient(
         timeout=20.0,
-        follow_redirects=True,
-        verify=settings.TARGET_VERIFY_SSL,
+        follow_redirects=not regression,
+        verify=True if regression else settings.TARGET_VERIFY_SSL,
     ) as client:
         for test_row in test_rows:
             res = await execute_single_test(
@@ -387,6 +391,12 @@ async def execute_batch(
                 run_batch_id=run_batch_id,
                 test_row=test_row,
             )
+            if regression:
+                # Persist provenance even when setup failed before the main request.
+                res.request_sent = {
+                    **(res.request_sent or {}),
+                    "_regression": {"baseline_batch_id": baseline_batch_id, "target": base_url},
+                }
             results.append(res)
 
     crud.bulk_create_run_logs(db, results)
