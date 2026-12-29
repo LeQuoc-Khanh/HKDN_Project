@@ -1,0 +1,352 @@
+{
+  "spec_id": "spec_v1_001",
+  "healed_count": 2,
+  "test_cases": [
+    {
+      "test_id": "tc_01",
+      "endpoint_id": "ep_04",
+      "field_path": "body.name",
+      "rule_hash": "sha256_abc123",
+      "test_type": "positive",
+      "title": "Create product with valid payload",
+      "prerequisites": [{ "action": "POST /api/auth/login", "extract": { "token": "$.access_token" } }],
+      "request": {
+        "method": "POST",
+        "path": "/api/products",
+        "headers": { "Authorization": "Bearer {{token}}", "Content-Type": "application/json" },
+        "body": { "name": "Laptop Dell XPS 15", "price": 1299.99, "category": "laptop", "stock": 10 }
+      },
+      "extract_vars": { "created_id": "$.id" },
+      "assertions": {
+        "expected_status": 201,
+        "schema_check": true,
+        "business_check": { "method": "GET", "path": "/api/products/{{created_id}}", "expected_status": 200 }
+      },
+      "teardown": { "method": "DELETE", "path": "/api/products/{{created_id}}" },
+      "validation_status": "Valid",
+      "validation_errors": [],
+      "updated_at": "2026-12-26T08:12:00Z"
+    },
+    {
+      "test_id": "tc_02",
+      "endpoint_id": "ep_04",
+      "field_path": "body.price",
+      "rule_hash": "sha256_abc123",
+      "test_type": "boundary",
+      "title": "Create product with price = 0 (min boundary)",
+      "prerequisites": [{ "action": "POST /api/auth/login", "extract": { "token": "$.access_token" } }],
+      "request": {
+        "method": "POST",
+        "path": "/api/products",
+        "headers": { "Authorization": "Bearer {{token}}", "Content-Type": "application/json" },
+        "body": { "name": "Free Sample", "price": 0, "category": "accessory", "stock": 0 }
+      },
+      "extract_vars": { "created_id": "$.id" },
+      "assertions": {
+        "expected_status": 201,
+        "schema_check": true,
+        "business_check": { "method": "GET", "path": "/api/products/{{created_id}}", "expected_status": 200 }
+      },
+      "teardown": { "method": "DELETE", "path": "/api/products/{{created_id}}" },
+      "validation_status": "Warning",
+      "validation_errors": [
+        { "code": "BOUNDARY_EDGE", "field_path": "body.price", "message": "Giá trị 0 nằm đúng biên min=0, cần review nghiệp vụ cho phép sản phẩm miễn phí.", "severity": "warning" }
+      ],
+      "updated_at": "2026-12-26T08:12:00Z"
+    },
+    {
+      "test_id": "tc_03",
+      "endpoint_id": "ep_04",
+      "field_path": "body.price",
+      "rule_hash": "sha256_abc123",
+      "test_type": "negative",
+      "title": "Create product with negative price",
+      "prerequisites": [{ "action": "POST /api/auth/login", "extract": { "token": "$.access_token" } }],
+      "request": {
+        "method": "POST",
+        "path": "/api/products",
+        "headers": { "Authorization": "Bearer {{token}}", "Content-Type": "application/json" },
+        "body": { "name": "Invalid Price", "price": -1, "category": "laptop" }
+      },
+      "extract_vars": {},
+      "assertions": {
+        "expected_status": 422,
+        "schema_check": true,
+        "business_check": { "method": "GET", "path": "/api/products?sort=desc", "expected_status": 200 }
+      },
+      "teardown": null,
+      "validation_status": "Valid",
+      "validation_errors": [],
+      "updated_at": "2026-12-26T08:12:00Z"
+    },
+    {
+      "test_id": "tc_04",
+      "endpoint_id": "ep_04",
+      "field_path": "body.category",
+      "rule_hash": "sha256_abc123",
+      "test_type": "negative",
+      "title": "Create product with category outside enum",
+      "prerequisites": [{ "action": "POST /api/auth/login", "extract": { "token": "$.access_token" } }],
+      "request": {
+        "method": "POST",
+        "path": "/api/products",
+        "headers": { "Authorization": "Bearer {{token}}", "Content-Type": "application/json" },
+        "body": { "name": "Camera", "price": 450, "category": "camera" }
+      },
+      "extract_vars": {},
+      "assertions": {
+        "expected_status": 422,
+        "schema_check": true,
+        "business_check": null
+      },
+      "teardown": null,
+      "validation_status": "Invalid Schema",
+      "validation_errors": [
+        { "code": "ENUM_MISMATCH", "field_path": "body.category", "message": "Giá trị 'camera' không nằm trong enum [laptop, phone, tablet, accessory] của Swagger V1 — test cần mô tả rõ đây là kịch bản negative được phép.", "severity": "error" },
+        { "code": "BAD_EXPECTED_STATUS", "field_path": "assertions.expected_status", "message": "Expected status 422 không có trong responses của endpoint (201).", "severity": "error" }
+      ],
+      "updated_at": "2026-12-26T08:12:00Z"
+    },
+    {
+      "test_id": "tc_05",
+      "endpoint_id": "ep_04",
+      "field_path": "body.name",
+      "rule_hash": "sha256_abc123",
+      "test_type": "boundary",
+      "title": "Create product with name length = 120 (maxLength)",
+      "prerequisites": [{ "action": "POST /api/auth/login", "extract": { "token": "$.access_token" } }],
+      "request": {
+        "method": "POST",
+        "path": "/api/products",
+        "headers": { "Authorization": "Bearer {{token}}", "Content-Type": "application/json" },
+        "body": { "name": "Laptop Gaming Pro Max 2026 Edition — 16 inch OLED 240Hz, RTX 5080, 64GB DDR5, 4TB NVMe SSD, full aluminum chassis, RGB backlit keyboard, 99Wh battery", "price": 99, "category": "phone" }
+      },
+      "extract_vars": { "created_id": "$.id" },
+      "assertions": {
+        "expected_status": 201,
+        "schema_check": true,
+        "business_check": { "method": "GET", "path": "/api/products/{{created_id}}", "expected_status": 200 }
+      },
+      "teardown": { "method": "DELETE", "path": "/api/products/{{created_id}}" },
+      "validation_status": "Valid",
+      "validation_errors": [],
+      "updated_at": "2026-12-26T08:12:00Z"
+    },
+    {
+      "test_id": "tc_06",
+      "endpoint_id": "ep_02",
+      "field_path": "body.email",
+      "rule_hash": "sha256_2b8e0d3f",
+      "test_type": "positive",
+      "title": "Register new account with valid email",
+      "prerequisites": [],
+      "request": {
+        "method": "POST",
+        "path": "/api/auth/register",
+        "headers": { "Content-Type": "application/json" },
+        "body": { "email": "new.user@example.com", "password": "Str0ngPass!", "full_name": "Nguyen Van A" }
+      },
+      "extract_vars": { "user_id": "$.id" },
+      "assertions": { "expected_status": 201, "schema_check": true, "business_check": null },
+      "teardown": { "method": "DELETE", "path": "/api/users/{{user_id}}" },
+      "validation_status": "Valid",
+      "validation_errors": [],
+      "updated_at": "2026-12-26T08:12:00Z"
+    },
+    {
+      "test_id": "tc_07",
+      "endpoint_id": "ep_02",
+      "field_path": "body.email",
+      "rule_hash": "sha256_2b8e0d3f",
+      "test_type": "negative",
+      "title": "Register with malformed email",
+      "prerequisites": [],
+      "request": {
+        "method": "POST",
+        "path": "/api/auth/register",
+        "headers": { "Content-Type": "application/json" },
+        "body": { "email": "not-an-email", "password": "Str0ngPass!", "full_name": "Nguyen Van B" }
+      },
+      "extract_vars": {},
+      "assertions": { "expected_status": 422, "schema_check": true, "business_check": null },
+      "teardown": null,
+      "validation_status": "Valid",
+      "validation_errors": [],
+      "updated_at": "2026-12-26T08:12:00Z"
+    },
+    {
+      "test_id": "tc_08",
+      "endpoint_id": "ep_02",
+      "field_path": "body.password",
+      "rule_hash": "sha256_2b8e0d3f",
+      "test_type": "boundary",
+      "title": "Register with password length = 7 (below minLength 8)",
+      "prerequisites": [],
+      "request": {
+        "method": "POST",
+        "path": "/api/auth/register",
+        "headers": { "Content-Type": "application/json" },
+        "body": { "email": "short.pw@example.com", "password": "1234567", "full_name": "Nguyen Van C" }
+      },
+      "extract_vars": {},
+      "assertions": { "expected_status": 422, "schema_check": true, "business_check": null },
+      "teardown": null,
+      "validation_status": "Warning",
+      "validation_errors": [
+        { "code": "BOUNDARY_EDGE", "field_path": "body.password", "message": "Giá trị dài 7 ký tự, sát biên minLength=8 — nên bổ sung thêm case 8 ký tự để đủ cặp boundary.", "severity": "warning" }
+      ],
+      "updated_at": "2026-12-26T08:12:00Z"
+    },
+    {
+      "test_id": "tc_09",
+      "endpoint_id": "ep_03",
+      "field_path": "query.limit",
+      "rule_hash": "sha256_3c9d1e40",
+      "test_type": "positive",
+      "title": "List products with default pagination",
+      "prerequisites": [],
+      "request": {
+        "method": "GET",
+        "path": "/api/products",
+        "headers": {},
+        "query": { "page": 1, "limit": 20 }
+      },
+      "extract_vars": { "first_product_id": "$.items[0].id" },
+      "assertions": { "expected_status": 200, "schema_check": true, "business_check": null },
+      "teardown": null,
+      "validation_status": "Valid",
+      "validation_errors": [],
+      "updated_at": "2026-12-26T08:12:00Z"
+    },
+    {
+      "test_id": "tc_10",
+      "endpoint_id": "ep_03",
+      "field_path": "query.limit",
+      "rule_hash": "sha256_3c9d1e40",
+      "test_type": "boundary",
+      "title": "List products with limit = 100 (max)",
+      "prerequisites": [],
+      "request": {
+        "method": "GET",
+        "path": "/api/products",
+        "headers": {},
+        "query": { "page": 1, "limit": 100 }
+      },
+      "extract_vars": {},
+      "assertions": { "expected_status": 200, "schema_check": true, "business_check": null },
+      "teardown": null,
+      "validation_status": "Valid",
+      "validation_errors": [],
+      "updated_at": "2026-12-26T08:12:00Z"
+    },
+    {
+      "test_id": "tc_11",
+      "endpoint_id": "ep_03",
+      "field_path": "query.limit",
+      "rule_hash": "sha256_3c9d1e40",
+      "test_type": "negative",
+      "title": "List products with limit = 101 (exceeds max)",
+      "prerequisites": [],
+      "request": {
+        "method": "GET",
+        "path": "/api/products",
+        "headers": {},
+        "query": { "page": 1, "limit": 101 }
+      },
+      "extract_vars": {},
+      "assertions": { "expected_status": 422, "schema_check": true, "business_check": null },
+      "teardown": null,
+      "validation_status": "Valid",
+      "validation_errors": [],
+      "updated_at": "2026-12-26T08:12:00Z"
+    },
+    {
+      "test_id": "tc_12",
+      "endpoint_id": "ep_01",
+      "field_path": "body.email",
+      "rule_hash": "sha256_1a7f9c2e",
+      "test_type": "positive",
+      "title": "Login with valid credentials",
+      "prerequisites": [],
+      "request": {
+        "method": "POST",
+        "path": "/api/auth/login",
+        "headers": { "Content-Type": "application/json" },
+        "body": { "email": "demo@shop.test", "password": "Password123" }
+      },
+      "extract_vars": { "token": "$.access_token" },
+      "assertions": { "expected_status": 200, "schema_check": true, "business_check": null },
+      "teardown": null,
+      "validation_status": "Valid",
+      "validation_errors": [],
+      "updated_at": "2026-12-26T08:12:00Z"
+    },
+    {
+      "test_id": "tc_13",
+      "endpoint_id": "ep_01",
+      "field_path": "body.password",
+      "rule_hash": "sha256_1a7f9c2e",
+      "test_type": "negative",
+      "title": "Login with wrong password",
+      "prerequisites": [],
+      "request": {
+        "method": "POST",
+        "path": "/api/auth/login",
+        "headers": { "Content-Type": "application/json" },
+        "body": { "email": "demo@shop.test", "password": "wrong-pass" }
+      },
+      "extract_vars": {},
+      "assertions": { "expected_status": 401, "schema_check": true, "business_check": null },
+      "teardown": null,
+      "validation_status": "Warning",
+      "validation_errors": [
+        { "code": "STATUS_NOT_DOCUMENTED", "field_path": "assertions.expected_status", "message": "401 chưa được khai báo trong responses của Swagger V1 (chỉ có 200).", "severity": "warning" }
+      ],
+      "updated_at": "2026-12-26T08:12:00Z"
+    },
+    {
+      "test_id": "tc_14",
+      "endpoint_id": "ep_08",
+      "field_path": "body.quantity",
+      "rule_hash": "sha256_7a3d5e84",
+      "test_type": "boundary",
+      "title": "Create order with quantity = 999 (max)",
+      "prerequisites": [
+        { "action": "POST /api/auth/login", "extract": { "token": "$.access_token" } },
+        { "action": "POST /api/products", "extract": { "product_id": "$.id" } }
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/api/orders",
+        "headers": { "Authorization": "Bearer {{token}}", "Content-Type": "application/json" },
+        "body": { "product_id": "{{product_id}}", "quantity": 999, "coupon": "SAVE2026" }
+      },
+      "extract_vars": { "order_id": "$.id" },
+      "assertions": {
+        "expected_status": 201,
+        "schema_check": true,
+        "business_check": { "method": "GET", "path": "/api/orders/{{order_id}}", "expected_status": 200 }
+      },
+      "teardown": { "method": "DELETE", "path": "/api/orders/{{order_id}}" },
+      "validation_status": "Valid",
+      "validation_errors": [],
+      "updated_at": "2026-12-26T08:12:00Z"
+    },
+    {
+      "test_id": "tc_15",
+      "endpoint_id": "ep_10",
+      "field_path": "headers.authorization",
+      "rule_hash": "sha256_9c5f70a6",
+      "test_type": "positive",
+      "title": "Get current user profile with bearer token",
+      "prerequisites": [{ "action": "POST /api/auth/login", "extract": { "token": "$.access_token" } }],
+      "request": { "method": "GET", "path": "/api/users/me", "headers": { "Authorization": "Bearer {{token}}" } },
+      "extract_vars": {},
+      "assertions": { "expected_status": 200, "schema_check": true, "business_check": null },
+      "teardown": null,
+      "validation_status": "Valid",
+      "validation_errors": [],
+      "updated_at": "2026-12-26T08:12:00Z"
+    }
+  ]
+}

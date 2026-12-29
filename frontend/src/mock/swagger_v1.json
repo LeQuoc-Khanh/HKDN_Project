@@ -1,0 +1,186 @@
+{
+  "spec_id": "spec_v1_001",
+  "name": "Shop API — Swagger V1",
+  "version": "V1",
+  "endpoints_count": 10,
+  "endpoints": [
+    {
+      "endpoint_id": "ep_01",
+      "path": "/api/auth/login",
+      "method": "POST",
+      "summary": "Đăng nhập lấy access token",
+      "operation_id": "login",
+      "tags": ["Auth"],
+      "required_fields": ["email", "password"],
+      "rules": {
+        "body.email": { "type": "string", "format": "email", "required": true },
+        "body.password": { "type": "string", "minLength": 6, "required": true }
+      },
+      "params": [],
+      "responses": {
+        "200": { "description": "OK", "schema": { "type": "object", "required": ["access_token"], "properties": { "access_token": { "type": "string" } } } }
+      },
+      "rule_hash": "sha256_1a7f9c2e"
+    },
+    {
+      "endpoint_id": "ep_02",
+      "path": "/api/auth/register",
+      "method": "POST",
+      "summary": "Đăng ký tài khoản",
+      "operation_id": "register",
+      "tags": ["Auth"],
+      "required_fields": ["email", "password", "full_name"],
+      "rules": {
+        "body.email": { "type": "string", "format": "email", "required": true },
+        "body.password": { "type": "string", "minLength": 8, "maxLength": 64, "required": true },
+        "body.full_name": { "type": "string", "minLength": 1, "maxLength": 100, "required": true }
+      },
+      "params": [],
+      "responses": { "201": { "description": "Created" } },
+      "rule_hash": "sha256_2b8e0d3f"
+    },
+    {
+      "endpoint_id": "ep_03",
+      "path": "/api/products",
+      "method": "GET",
+      "summary": "Lấy danh sách sản phẩm",
+      "operation_id": "listProducts",
+      "tags": ["Products"],
+      "required_fields": [],
+      "rules": {
+        "query.page": { "type": "integer", "min": 1, "default": 1 },
+        "query.limit": { "type": "integer", "min": 1, "max": 100, "default": 20 },
+        "query.category": { "type": "string", "enum": ["laptop", "phone", "tablet", "accessory"] },
+        "query.sort": { "type": "string", "enum": ["asc", "desc"] }
+      },
+      "params": [
+        { "name": "page", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1 } },
+        { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 100 } }
+      ],
+      "responses": { "200": { "description": "OK" } },
+      "rule_hash": "sha256_3c9d1e40"
+    },
+    {
+      "endpoint_id": "ep_04",
+      "path": "/api/products",
+      "method": "POST",
+      "summary": "Tạo sản phẩm mới",
+      "operation_id": "createProduct",
+      "tags": ["Products"],
+      "required_fields": ["name", "price", "category"],
+      "rules": {
+        "body.name": { "type": "string", "minLength": 1, "maxLength": 120, "required": true },
+        "body.price": { "type": "number", "min": 0, "max": 1000000, "required": true },
+        "body.category": { "type": "string", "enum": ["laptop", "phone", "tablet", "accessory"], "required": true },
+        "body.stock": { "type": "integer", "min": 0, "max": 10000 },
+        "body.description": { "type": "string", "maxLength": 1000 }
+      },
+      "params": [],
+      "responses": {
+        "201": {
+          "description": "Created",
+          "schema": {
+            "type": "object",
+            "required": ["id", "name", "price"],
+            "properties": { "id": { "type": "string", "format": "uuid" }, "name": { "type": "string" }, "price": { "type": "number" } }
+          }
+        }
+      },
+      "rule_hash": "sha256_abc123"
+    },
+    {
+      "endpoint_id": "ep_05",
+      "path": "/api/products/{product_id}",
+      "method": "GET",
+      "summary": "Xem chi tiết sản phẩm",
+      "operation_id": "getProduct",
+      "tags": ["Products"],
+      "required_fields": ["path.product_id"],
+      "rules": {
+        "params.product_id": { "type": "string", "format": "uuid", "required": true }
+      },
+      "params": [{ "name": "product_id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }],
+      "responses": { "200": { "description": "OK" }, "404": { "description": "Not Found" } },
+      "rule_hash": "sha256_4d0a2b51"
+    },
+    {
+      "endpoint_id": "ep_06",
+      "path": "/api/products/{product_id}",
+      "method": "PUT",
+      "summary": "Cập nhật sản phẩm",
+      "operation_id": "updateProduct",
+      "tags": ["Products"],
+      "required_fields": ["path.product_id", "name", "price"],
+      "rules": {
+        "params.product_id": { "type": "string", "format": "uuid", "required": true },
+        "body.name": { "type": "string", "minLength": 1, "maxLength": 120, "required": true },
+        "body.price": { "type": "number", "min": 0, "required": true }
+      },
+      "params": [{ "name": "product_id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }],
+      "responses": { "200": { "description": "OK" } },
+      "rule_hash": "sha256_5e1b3c62"
+    },
+    {
+      "endpoint_id": "ep_07",
+      "path": "/api/products/{product_id}",
+      "method": "DELETE",
+      "summary": "Xoá sản phẩm",
+      "operation_id": "deleteProduct",
+      "tags": ["Products"],
+      "required_fields": ["path.product_id"],
+      "rules": {
+        "params.product_id": { "type": "string", "format": "uuid", "required": true }
+      },
+      "params": [{ "name": "product_id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }],
+      "responses": { "204": { "description": "No Content" } },
+      "rule_hash": "sha256_6f2c4d73"
+    },
+    {
+      "endpoint_id": "ep_08",
+      "path": "/api/orders",
+      "method": "POST",
+      "summary": "Tạo đơn hàng",
+      "operation_id": "createOrder",
+      "tags": ["Orders"],
+      "required_fields": ["product_id", "quantity"],
+      "rules": {
+        "body.product_id": { "type": "string", "format": "uuid", "required": true },
+        "body.quantity": { "type": "integer", "min": 1, "max": 999, "required": true },
+        "body.coupon": { "type": "string", "pattern": "^[A-Z0-9]{4,10}$" }
+      },
+      "params": [],
+      "responses": { "201": { "description": "Created" } },
+      "rule_hash": "sha256_7a3d5e84"
+    },
+    {
+      "endpoint_id": "ep_09",
+      "path": "/api/orders/{order_id}",
+      "method": "GET",
+      "summary": "Xem chi tiết đơn hàng",
+      "operation_id": "getOrder",
+      "tags": ["Orders"],
+      "required_fields": ["path.order_id"],
+      "rules": {
+        "params.order_id": { "type": "string", "format": "uuid", "required": true }
+      },
+      "params": [{ "name": "order_id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }],
+      "responses": { "200": { "description": "OK" } },
+      "rule_hash": "sha256_8b4e6f95"
+    },
+    {
+      "endpoint_id": "ep_10",
+      "path": "/api/users/me",
+      "method": "GET",
+      "summary": "Lấy thông tin người dùng hiện tại",
+      "operation_id": "getMe",
+      "tags": ["Users"],
+      "required_fields": ["header.authorization"],
+      "rules": {
+        "headers.authorization": { "type": "string", "pattern": "^Bearer .+", "required": true }
+      },
+      "params": [{ "name": "Authorization", "in": "header", "required": true, "schema": { "type": "string" } }],
+      "responses": { "200": { "description": "OK" } },
+      "rule_hash": "sha256_9c5f70a6"
+    }
+  ]
+}
