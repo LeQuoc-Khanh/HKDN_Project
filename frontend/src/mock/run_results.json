@@ -1,0 +1,284 @@
+{
+  "run_batch_id": "batch_01",
+  "generated_at": "2026-12-26T08:30:00Z",
+  "summary": {
+    "total": 14,
+    "pass": 11,
+    "fail": 2,
+    "error": 1,
+    "pass_rate_pct": 78.6,
+    "coverage_pct": 70.0
+  },
+  "endpoint_coverage_pct": 70.0,
+  "method_coverage_pct": 80.0,
+  "covered_endpoints": ["ep_01", "ep_02", "ep_03", "ep_04", "ep_08", "ep_10"],
+  "uncovered_endpoints": ["ep_05", "ep_06", "ep_07", "ep_09"],
+  "distribution": {
+    "positive": { "total": 5, "passed": 5, "failed": 0 },
+    "negative": { "total": 5, "passed": 3, "failed": 2 },
+    "boundary": { "total": 4, "passed": 3, "failed": 1 }
+  },
+  "by_status": { "Valid": 11, "Warning": 3, "Invalid Schema": 1 },
+  "results": [
+    {
+      "run_batch_id": "batch_01",
+      "test_id": "tc_12",
+      "test_title": "Login with valid credentials",
+      "endpoint_id": "ep_01",
+      "test_type": "positive",
+      "overall_status": "PASS",
+      "tiers": {
+        "http_status": { "passed": true, "expected": 200, "actual": 200 },
+        "response_schema": { "passed": true, "errors": [] },
+        "business_state": { "passed": true, "detail": "No business state check configured — skipped" }
+      },
+      "teardown_status": "NOT_REQUIRED",
+      "teardown_detail": "Test không tạo dữ liệu rác.",
+      "latency_ms": 87,
+      "request_sent": { "method": "POST", "url": "http://localhost:8001/api/auth/login", "headers": { "Content-Type": "application/json" }, "body": { "email": "demo@shop.test", "password": "Password123" } },
+      "response_received": { "status_code": 200, "body": { "access_token": "eyJhbGciOiJIUzI1NiIs...", "token_type": "bearer", "expires_in": 3600 } },
+      "executed_at": "2026-12-26T08:30:01Z"
+    },
+    {
+      "run_batch_id": "batch_01",
+      "test_id": "tc_01",
+      "test_title": "Create product with valid payload",
+      "endpoint_id": "ep_04",
+      "test_type": "positive",
+      "overall_status": "PASS",
+      "tiers": {
+        "http_status": { "passed": true, "expected": 201, "actual": 201 },
+        "response_schema": { "passed": true, "errors": [] },
+        "business_state": { "passed": true, "detail": "GET /api/products/{{created_id}} → 200, record exists" }
+      },
+      "teardown_status": "CLEANED",
+      "teardown_detail": "DELETE /api/products/{{created_id}} → 204",
+      "latency_ms": 142,
+      "request_sent": { "method": "POST", "url": "http://localhost:8001/api/products", "headers": { "Authorization": "Bearer {{token}}", "Content-Type": "application/json" }, "body": { "name": "Laptop Dell XPS 15", "price": 1299.99, "category": "laptop", "stock": 10 } },
+      "response_received": { "status_code": 201, "body": { "id": "6f1e2d3c-4b5a-6c7d-8e9f-0a1b2c3d4e5f", "name": "Laptop Dell XPS 15", "price": 1299.99, "category": "laptop", "stock": 10 } },
+      "executed_at": "2026-12-26T08:30:01Z"
+    },
+    {
+      "run_batch_id": "batch_01",
+      "test_id": "tc_05",
+      "test_title": "Create product with name length = 120 (maxLength)",
+      "endpoint_id": "ep_04",
+      "test_type": "boundary",
+      "overall_status": "PASS",
+      "tiers": {
+        "http_status": { "passed": true, "expected": 201, "actual": 201 },
+        "response_schema": { "passed": true, "errors": [] },
+        "business_state": { "passed": true, "detail": "GET /api/products/{{created_id}} → 200, record exists" }
+      },
+      "teardown_status": "CLEANED",
+      "teardown_detail": "DELETE /api/products/{{created_id}} → 204",
+      "latency_ms": 151,
+      "request_sent": { "method": "POST", "url": "http://localhost:8001/api/products", "body": { "name": "AAAA…(120 ký tự)", "price": 99, "category": "phone" } },
+      "response_received": { "status_code": 201, "body": { "id": "7a2f3e4d-5c6b-7d8e-9f0a-1b2c3d4e5f60", "price": 99, "category": "phone" } },
+      "executed_at": "2026-12-26T08:30:02Z"
+    },
+    {
+      "run_batch_id": "batch_01",
+      "test_id": "tc_02",
+      "test_title": "Create product with price = 0 (min boundary)",
+      "endpoint_id": "ep_04",
+      "test_type": "boundary",
+      "overall_status": "PASS",
+      "tiers": {
+        "http_status": { "passed": true, "expected": 201, "actual": 201 },
+        "response_schema": { "passed": true, "errors": [] },
+        "business_state": { "passed": true, "detail": "GET /api/products/{{created_id}} → 200, record exists" }
+      },
+      "teardown_status": "CLEANED",
+      "teardown_detail": "DELETE /api/products/{{created_id}} → 204",
+      "latency_ms": 133,
+      "request_sent": { "method": "POST", "url": "http://localhost:8001/api/products", "body": { "name": "Free Sample", "price": 0, "category": "accessory", "stock": 0 } },
+      "response_received": { "status_code": 201, "body": { "id": "8b3a4f5e-6d7c-8e9f-a0b1-2c3d4e5f6071", "name": "Free Sample", "price": 0 } },
+      "executed_at": "2026-12-26T08:30:02Z"
+    },
+    {
+      "run_batch_id": "batch_01",
+      "test_id": "tc_06",
+      "test_title": "Register new account with valid email",
+      "endpoint_id": "ep_02",
+      "test_type": "positive",
+      "overall_status": "PASS",
+      "tiers": {
+        "http_status": { "passed": true, "expected": 201, "actual": 201 },
+        "response_schema": { "passed": true, "errors": [] },
+        "business_state": { "passed": true, "detail": "No business state check configured — skipped" }
+      },
+      "teardown_status": "CLEANED",
+      "teardown_detail": "DELETE /api/users/{{user_id}} → 204",
+      "latency_ms": 198,
+      "request_sent": { "method": "POST", "url": "http://localhost:8001/api/auth/register", "body": { "email": "new.user@example.com", "password": "Str0ngPass!", "full_name": "Nguyen Van A" } },
+      "response_received": { "status_code": 201, "body": { "id": "9c4b5a6f-7e8d-9f0a-b1c2-3d4e5f607182", "email": "new.user@example.com" } },
+      "executed_at": "2026-12-26T08:30:03Z"
+    },
+    {
+      "run_batch_id": "batch_01",
+      "test_id": "tc_09",
+      "test_title": "List products with default pagination",
+      "endpoint_id": "ep_03",
+      "test_type": "positive",
+      "overall_status": "PASS",
+      "tiers": {
+        "http_status": { "passed": true, "expected": 200, "actual": 200 },
+        "response_schema": { "passed": true, "errors": [] },
+        "business_state": { "passed": true, "detail": "No business state check configured — skipped" }
+      },
+      "teardown_status": "NOT_REQUIRED",
+      "latency_ms": 64,
+      "request_sent": { "method": "GET", "url": "http://localhost:8001/api/products?page=1&limit=20" },
+      "response_received": { "status_code": 200, "body": { "items": [{ "id": "6f1e2d3c-4b5a-6c7d-8e9f-0a1b2c3d4e5f" }], "total": 1 } },
+      "executed_at": "2026-12-26T08:30:03Z"
+    },
+    {
+      "run_batch_id": "batch_01",
+      "test_id": "tc_10",
+      "test_title": "List products with limit = 100 (max)",
+      "endpoint_id": "ep_03",
+      "test_type": "boundary",
+      "overall_status": "PASS",
+      "tiers": {
+        "http_status": { "passed": true, "expected": 200, "actual": 200 },
+        "response_schema": { "passed": true, "errors": [] },
+        "business_state": { "passed": true, "detail": "No business state check configured — skipped" }
+      },
+      "teardown_status": "NOT_REQUIRED",
+      "latency_ms": 71,
+      "request_sent": { "method": "GET", "url": "http://localhost:8001/api/products?page=1&limit=100" },
+      "response_received": { "status_code": 200, "body": { "items": [], "total": 0 } },
+      "executed_at": "2026-12-26T08:30:04Z"
+    },
+    {
+      "run_batch_id": "batch_01",
+      "test_id": "tc_11",
+      "test_title": "List products with limit = 101 (exceeds max)",
+      "endpoint_id": "ep_03",
+      "test_type": "negative",
+      "overall_status": "PASS",
+      "tiers": {
+        "http_status": { "passed": true, "expected": 422, "actual": 422 },
+        "response_schema": { "passed": true, "errors": [] },
+        "business_state": { "passed": true, "detail": "No business state check configured — skipped" }
+      },
+      "teardown_status": "NOT_REQUIRED",
+      "latency_ms": 59,
+      "request_sent": { "method": "GET", "url": "http://localhost:8001/api/products?page=1&limit=101" },
+      "response_received": { "status_code": 422, "body": { "detail": [{ "loc": ["query", "limit"], "msg": "ensure this value is less than or equal to 100" }] } },
+      "executed_at": "2026-12-26T08:30:04Z"
+    },
+    {
+      "run_batch_id": "batch_01",
+      "test_id": "tc_07",
+      "test_title": "Register with malformed email",
+      "endpoint_id": "ep_02",
+      "test_type": "negative",
+      "overall_status": "PASS",
+      "tiers": {
+        "http_status": { "passed": true, "expected": 422, "actual": 422 },
+        "response_schema": { "passed": false, "errors": ["$: expected object with 'detail' array", "$.detail[0].loc: expected array, got string"] },
+        "business_state": { "passed": true, "detail": "No business state check configured — skipped" }
+      },
+      "teardown_status": "NOT_REQUIRED",
+      "latency_ms": 103,
+      "request_sent": { "method": "POST", "url": "http://localhost:8001/api/auth/register", "body": { "email": "not-an-email", "password": "Str0ngPass!", "full_name": "Nguyen Van B" } },
+      "response_received": { "status_code": 422, "body": { "detail": "Invalid email format at body.email" } },
+      "executed_at": "2026-12-26T08:30:05Z"
+    },
+    {
+      "run_batch_id": "batch_01",
+      "test_id": "tc_03",
+      "test_title": "Create product with negative price",
+      "endpoint_id": "ep_04",
+      "test_type": "negative",
+      "overall_status": "FAIL",
+      "tiers": {
+        "http_status": { "passed": false, "expected": 422, "actual": 201 },
+        "response_schema": { "passed": true, "errors": [] },
+        "business_state": { "passed": false, "detail": "Record với price=-1 vẫn được lưu vào DB (GET /api/products/{{created_id}} → 200)" }
+      },
+      "teardown_status": "CLEANED",
+      "teardown_detail": "DELETE /api/products/{{created_id}} → 204 (đã dọn dữ liệu rác dù test fail)",
+      "latency_ms": 176,
+      "request_sent": { "method": "POST", "url": "http://localhost:8001/api/products", "body": { "name": "Invalid Price", "price": -1, "category": "laptop" } },
+      "response_received": { "status_code": 201, "body": { "id": "a0d1e2f3-1111-4222-8333-944455556666", "name": "Invalid Price", "price": -1, "category": "laptop" } },
+      "executed_at": "2026-12-26T08:30:05Z"
+    },
+    {
+      "run_batch_id": "batch_01",
+      "test_id": "tc_08",
+      "test_title": "Register with password length = 7 (below minLength 8)",
+      "endpoint_id": "ep_02",
+      "test_type": "boundary",
+      "overall_status": "FAIL",
+      "tiers": {
+        "http_status": { "passed": true, "expected": 422, "actual": 422 },
+        "response_schema": { "passed": false, "errors": ["$.detail[0].msg: expected string, got number"] },
+        "business_state": { "passed": true, "detail": "No business state check configured — skipped" }
+      },
+      "teardown_status": "CLEANED",
+      "teardown_detail": "Không có teardown khai báo — record lỗi không được tạo, không có dữ liệu rác.",
+      "latency_ms": 95,
+      "request_sent": { "method": "POST", "url": "http://localhost:8001/api/auth/register", "body": { "email": "short.pw@example.com", "password": "1234567", "full_name": "Nguyen Van C" } },
+      "response_received": { "status_code": 422, "body": { "detail": [{ "loc": ["body", "password"], "msg": 1234 }] } },
+      "executed_at": "2026-12-26T08:30:06Z"
+    },
+    {
+      "run_batch_id": "batch_01",
+      "test_id": "tc_14",
+      "test_title": "Create order with quantity = 999 (max)",
+      "endpoint_id": "ep_08",
+      "test_type": "boundary",
+      "overall_status": "ERROR",
+      "tiers": {
+        "http_status": { "passed": false, "expected": 201, "actual": 0 },
+        "response_schema": { "passed": false, "errors": ["Không nhận được response — ReadTimeout sau 10s"] },
+        "business_state": { "passed": false, "detail": "Không thể kiểm chứng Business State do request chính thất bại" }
+      },
+      "teardown_status": "FAILED",
+      "teardown_detail": "DELETE /api/orders/{{order_id}} → 404 (order_id chưa được tạo)",
+      "latency_ms": 10000,
+      "request_sent": { "method": "POST", "url": "http://localhost:8001/api/orders", "body": { "product_id": "{{product_id}}", "quantity": 999, "coupon": "SAVE2026" } },
+      "response_received": { "status_code": 0, "body": null },
+      "executed_at": "2026-12-26T08:30:16Z"
+    },
+    {
+      "run_batch_id": "batch_01",
+      "test_id": "tc_13",
+      "test_title": "Login with wrong password",
+      "endpoint_id": "ep_01",
+      "test_type": "negative",
+      "overall_status": "PASS",
+      "tiers": {
+        "http_status": { "passed": true, "expected": 401, "actual": 401 },
+        "response_schema": { "passed": true, "errors": [] },
+        "business_state": { "passed": true, "detail": "No business state check configured — skipped" }
+      },
+      "teardown_status": "NOT_REQUIRED",
+      "latency_ms": 112,
+      "request_sent": { "method": "POST", "url": "http://localhost:8001/api/auth/login", "body": { "email": "demo@shop.test", "password": "wrong-pass" } },
+      "response_received": { "status_code": 401, "body": { "detail": "Invalid credentials" } },
+      "executed_at": "2026-12-26T08:30:16Z"
+    },
+    {
+      "run_batch_id": "batch_01",
+      "test_id": "tc_15",
+      "test_title": "Get current user profile with bearer token",
+      "endpoint_id": "ep_10",
+      "test_type": "positive",
+      "overall_status": "PASS",
+      "tiers": {
+        "http_status": { "passed": true, "expected": 200, "actual": 200 },
+        "response_schema": { "passed": true, "errors": [] },
+        "business_state": { "passed": true, "detail": "No business state check configured — skipped" }
+      },
+      "teardown_status": "NOT_REQUIRED",
+      "latency_ms": 78,
+      "request_sent": { "method": "GET", "url": "http://localhost:8001/api/users/me", "headers": { "Authorization": "Bearer {{token}}" } },
+      "response_received": { "status_code": 200, "body": { "id": "11111111-2222-3333-4444-555555555555", "email": "demo@shop.test", "full_name": "Demo User" } },
+      "executed_at": "2026-12-26T08:30:17Z"
+    }
+  ]
+}

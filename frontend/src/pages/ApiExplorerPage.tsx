@@ -67,7 +67,7 @@ export function ApiExplorerPage({
       const match = endpoints.find((e) => e.endpoint_id === focusedId);
       if (match) return match;
     }
-    return filteredEndpoints[0] || endpoints[0] || null;
+    return filteredEndpoints[0] || null;
   }, [endpoints, filteredEndpoints, focusedId]);
 
   const toggleSelect = (id: string) => {
@@ -114,7 +114,7 @@ export function ApiExplorerPage({
     const ids =
       selectedIds.size > 0
         ? Array.from(selectedIds)
-        : endpoints.map((e) => e.endpoint_id);
+        : filteredEndpoints.map((e) => e.endpoint_id);
     if (ids.length === 0) return;
     await onGenerateTests(ids);
   };
@@ -249,7 +249,7 @@ export function ApiExplorerPage({
               <button
                 type="button"
                 onClick={handleGenerate}
-                disabled={generating || endpoints.length === 0}
+                disabled={generating || filteredEndpoints.length === 0}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white shadow-xs hover:bg-emerald-700 disabled:opacity-50"
               >
                 {generating ? (
@@ -261,7 +261,7 @@ export function ApiExplorerPage({
                   ? "AI đang sinh test..."
                   : selectedIds.size > 0
                   ? `Sinh AI Test (${selectedIds.size})`
-                  : `Sinh AI Test (Tất cả)`}
+                  : `Sinh AI Test (${filteredEndpoints.length})`}
               </button>
             </div>
 
@@ -271,14 +271,14 @@ export function ApiExplorerPage({
                 <input
                   type="text"
                   value={search}
-                  onChange={(e) => setSearch(e.target.value)}
+                  onChange={(e) => {setSelectedIds(new Set()); setFocusedId(null); setSearch(e.target.value);}}
                   placeholder="Tìm path hoặc mô tả..."
                   className="w-full rounded-lg border border-slate-300 py-1.5 pr-2 pl-8 text-xs focus:border-indigo-500 focus:outline-none"
                 />
               </div>
               <select
                 value={methodFilter}
-                onChange={(e) => setMethodFilter(e.target.value)}
+                onChange={(e) => {setSelectedIds(new Set()); setFocusedId(null); setMethodFilter(e.target.value);}}
                 className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-medium text-slate-700"
               >
                 <option value="ALL">ALL</option>

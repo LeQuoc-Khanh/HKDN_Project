@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
+import re
 import time
 import uuid
 from typing import Any, Dict, List, Literal, Optional
@@ -31,6 +32,8 @@ except ImportError:
     validator = None  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
+MIN_TESTS_PER_ENDPOINT = 10
+MAX_FALLBACK_TESTS = 12
 
 
 # ==========================================
@@ -369,6 +372,105 @@ def _sample_value_from_schema(prop_name: str, schema: Dict[str, Any]) -> Any:
     return f"Test {prop_name}"
 
 
+def _boundary_values_from_schema(schema: Dict[str, Any]) -> List[tuple[str, Any]]:
+    if not isinstance(schema, dict) or "const" in schema:
+        return []
+    if isinstance(schema.get("enum"), list):
+        values = schema["enum"]
+        if not values:
+            return []
+        candidates = [("enum-first", values[0])]
+        if len(values) > 1 and values[-1] != values[0]:
+            candidates.append(("enum-last", values[-1]))
+        return candidates
+    if schema.get("multipleOf") is not None:
+        return []
+
+    candidates: List[tuple[str, Any]] = []
+    schema_type = schema.get("type")
+    if schema_type in {"integer", "number"}:
+        exclusive_min = schema.get("exclusiveMinimum")
+        has_exclusive_min = isinstance(exclusive_min, (int, float)) and not isinstance(
+            exclusive_min, bool
+        )
+        if "minimum" in schema or has_exclusive_min:
+            if has_exclusive_min:
+                lower_value = exclusive_min + (
+                    1 if schema_type == "integer" else 0.01
+                )
+            else:
+                lower_value = schema["minimum"]
+            if exclusive_min is True:
+                lower_value += 1 if schema_type == "integer" else 0.01
+            value = int(lower_value) if schema_type == "integer" else float(lower_value)
+            candidates.append(("minimum", value))
+
+        exclusive_max = schema.get("exclusiveMaximum")
+        has_exclusive_max = isinstance(exclusive_max, (int, float)) and not isinstance(
+            exclusive_max, bool
+        )
+        if "maximum" in schema or has_exclusive_max:
+            if has_exclusive_max:
+                upper_value = exclusive_max - (
+                    1 if schema_type == "integer" else 0.01
+                )
+            else:
+                upper_value = schema["maximum"]
+            if exclusive_max is True:
+                upper_value -= 1 if schema_type == "integer" else 0.01
+            value = int(upper_value) if schema_type == "integer" else float(upper_value)
+            candidates.append(("maximum", value))
+
+    if schema_type == "string" and not schema.get("format"):
+        if "minLength" in schema:
+            candidates.append(("minLength", "x" * int(schema["minLength"])))
+        if "maxLength" in schema:
+            candidates.append(
+                ("maxLength", "x" * min(int(schema["maxLength"]), 256))
+            )
+
+    unique: List[tuple[str, Any]] = []
+    seen_values = set()
+    for label, value in candidates:
+        encoded = json.dumps(value, sort_keys=True, default=str)
+        if encoded not in seen_values:
+            seen_values.add(encoded)
+            unique.append((label, value))
+    return unique
+
+
+def _invalid_value_for_schema(schema: Dict[str, Any]) -> Optional[Any]:
+    if not isinstance(schema, dict):
+        return None
+
+    enum_values = schema.get("enum")
+    if not isinstance(enum_values, list):
+        enum_values = []
+    invalid_by_type = {
+        "string": 123,
+        "integer": "not-an-integer",
+        "number": "not-a-number",
+        "boolean": "not-a-boolean",
+        "array": "not-an-array",
+        "object": "not-an-object",
+    }
+    schema_type = schema.get("type")
+    if schema_type in invalid_by_type:
+        candidate = invalid_by_type[schema_type]
+    elif enum_values:
+        candidate = "__invalid_enum_value__"
+    else:
+        return None
+
+    if candidate in enum_values:
+        candidate = "__invalid_enum_value__"
+        while candidate in enum_values:
+            candidate += "_"
+    if "const" in schema and candidate == schema["const"]:
+        candidate = "__invalid_const_value__"
+    return candidate
+
+
 def _rule_based_fallback_tests(endpoint: EndpointModel) -> List[DeclarativeTestSpec]:
     rules = endpoint.rules_json or {}
     op_id = rules.get("_operation_id") or f"{endpoint.method}_{endpoint.path}"
@@ -461,12 +563,38 @@ def _rule_based_fallback_tests(endpoint: EndpointModel) -> List[DeclarativeTestS
         )
     ]
 
+    # Generate schema-valid boundary requests one constrained field at a time.
+    if isinstance(pos_body, dict):
+        body_properties = (endpoint.body_schema or {}).get("properties") or {}
+        for field_name, field_schema in body_properties.items():
+            for boundary_label, boundary_value in _boundary_values_from_schema(
+                field_schema
+            ):
+                if len(tests) >= MAX_FALLBACK_TESTS - 1:
+                    break
+                boundary_spec = tests[0].model_copy(deep=True)
+                boundary_spec.test_id = str(uuid.uuid4())
+                boundary_spec.stable_key = (
+                    f"{op_id}::boundary::body.{field_name}::{boundary_label}"
+                )
+                boundary_spec.field_path = f"body.{field_name}"
+                boundary_spec.test_type = "boundary"
+                boundary_spec.title = (
+                    f"Boundary (Rule-based): {method} {path} "
+                    f"với body.{field_name} tại ngưỡng {boundary_label}"
+                )
+                boundary_spec.request.body = {**pos_body, field_name: boundary_value}
+                tests.append(boundary_spec)
+            if len(tests) >= MAX_FALLBACK_TESTS - 1:
+                break
+
     # Negative 422 test (malformed UUID or missing required body field)
     neg_path = pos_path
     neg_prereqs: List[PrerequisiteStep] = []
     neg_body = dict(pos_body) if isinstance(pos_body, dict) else None
     neg_query: Dict[str, Any] = {}
     neg_field = "request.*"
+    neg_scenario: Optional[str] = None
 
     if "{" in path:
         for p_name, p_meta in (endpoint.params_schema or {}).items():
@@ -480,8 +608,23 @@ def _rule_based_fallback_tests(endpoint: EndpointModel) -> List[DeclarativeTestS
                 neg_field = f"path.{p_name}"
                 break
     elif isinstance(neg_body, dict) and neg_body:
-        first_key = next(iter(neg_body.keys()))
-        neg_body.pop(first_key)
+        required_fields = (endpoint.body_schema or {}).get("required") or []
+        first_key = next(
+            (field for field in required_fields if field in neg_body),
+            next(iter(neg_body.keys())),
+        )
+        if first_key in required_fields:
+            neg_body.pop(first_key)
+            neg_scenario = "missing-required"
+        else:
+            invalid_value = _invalid_value_for_schema(
+                ((endpoint.body_schema or {}).get("properties") or {}).get(first_key, {})
+            )
+            if invalid_value is None:
+                neg_body.pop(first_key)
+            else:
+                neg_body[first_key] = invalid_value
+                neg_scenario = "invalid-type"
         neg_field = f"body.{first_key}"
     elif endpoint.params_schema:
         first_q = next(iter(endpoint.params_schema.keys()))
@@ -517,6 +660,83 @@ def _rule_based_fallback_tests(endpoint: EndpointModel) -> List[DeclarativeTestS
             validation_errors=[],
         )
     )
+
+    # Each required body field gets its own omission case so failures identify
+    # the exact contract rule instead of bundling several violations together.
+    required_fields = (endpoint.body_schema or {}).get("required") or []
+    omitted_field = (
+        neg_field.removeprefix("body.")
+        if neg_scenario == "missing-required" and neg_field.startswith("body.")
+        else None
+    )
+    for field_name in required_fields:
+        if len(tests) >= MAX_FALLBACK_TESTS:
+            break
+        if field_name == omitted_field:
+            continue
+        missing_body = dict(pos_body) if isinstance(pos_body, dict) else {}
+        missing_body.pop(field_name, None)
+        missing_spec = tests[0].model_copy(deep=True)
+        missing_spec.test_id = str(uuid.uuid4())
+        missing_spec.stable_key = (
+            f"{op_id}::negative::body.{field_name}::missing-required"
+        )
+        missing_spec.field_path = f"body.{field_name}"
+        missing_spec.test_type = "negative"
+        missing_spec.title = (
+            f"Negative (Rule-based): {method} {path} thiếu trường bắt buộc {field_name}"
+        )
+        missing_spec.prerequisites = list(prereqs)
+        missing_spec.request.path = pos_path
+        missing_spec.request.body = missing_body
+        missing_spec.request.headers = {"Content-Type": "application/json"}
+        missing_spec.extract_vars = {}
+        missing_spec.assertions.expected_status = 422
+        missing_spec.assertions.expected_body_fields = {
+            "error.code": "VALIDATION_ERROR"
+        }
+        missing_spec.teardown = None
+        tests.append(missing_spec)
+
+    body_properties = (endpoint.body_schema or {}).get("properties") or {}
+    invalid_field = (
+        neg_field.removeprefix("body.")
+        if neg_scenario == "invalid-type" and neg_field.startswith("body.")
+        else None
+    )
+    for field_name, field_schema in body_properties.items():
+        if len(tests) >= MAX_FALLBACK_TESTS:
+            break
+        if field_name == invalid_field:
+            continue
+        invalid_value = _invalid_value_for_schema(field_schema)
+        if invalid_value is None:
+            continue
+        invalid_body = dict(pos_body) if isinstance(pos_body, dict) else {}
+        invalid_body[field_name] = invalid_value
+        invalid_spec = tests[0].model_copy(deep=True)
+        invalid_spec.test_id = str(uuid.uuid4())
+        invalid_spec.stable_key = (
+            f"{op_id}::negative::body.{field_name}::invalid-type"
+        )
+        invalid_spec.field_path = f"body.{field_name}"
+        invalid_spec.test_type = "negative"
+        invalid_spec.title = (
+            f"Negative (Rule-based): {method} {path} "
+            f"với body.{field_name} sai kiểu dữ liệu"
+        )
+        invalid_spec.prerequisites = list(prereqs)
+        invalid_spec.request.path = pos_path
+        invalid_spec.request.body = invalid_body
+        invalid_spec.request.headers = {"Content-Type": "application/json"}
+        invalid_spec.extract_vars = {}
+        invalid_spec.assertions.expected_status = 422
+        invalid_spec.assertions.expected_body_fields = {
+            "error.code": "VALIDATION_ERROR"
+        }
+        invalid_spec.teardown = None
+        tests.append(invalid_spec)
+
     return tests
 
 
@@ -527,16 +747,520 @@ def _deduplicate_specs(specs: List[DeclarativeTestSpec]) -> List[DeclarativeTest
         sig = (
             spec.endpoint_id,
             spec.test_type,
+            spec.field_path,
             spec.request.method,
             spec.request.path,
             spec.assertions.expected_status,
-            spec.title.strip().lower(),
+            json.dumps(spec.request.query, sort_keys=True, default=str),
+            json.dumps(spec.request.body, sort_keys=True, default=str),
+            json.dumps(
+                [step.model_dump(mode="json") for step in spec.prerequisites],
+                sort_keys=True,
+                default=str,
+            ),
         )
         if sig in seen:
             continue
         seen.add(sig)
         unique.append(spec)
     return unique
+
+
+def _mini_shop_scenario(
+    base: DeclarativeTestSpec,
+    scenario_id: str,
+    test_type: str,
+    field_path: str,
+    title: str,
+    *,
+    expected_status: Optional[int] = None,
+    request_path: Optional[str] = None,
+    request_body: Optional[Dict[str, Any]] = None,
+    request_query: Optional[Dict[str, Any]] = None,
+    prerequisites: Optional[List[PrerequisiteStep]] = None,
+    error_code: Optional[str] = None,
+) -> DeclarativeTestSpec:
+    spec = base.model_copy(deep=True)
+    spec.test_id = str(uuid.uuid4())
+    spec.stable_key = (
+        f"{spec.operation_id or spec.request.method}::{test_type}::{field_path}::{scenario_id}"
+    )
+    spec.field_path = field_path
+    spec.test_type = test_type  # type: ignore[assignment]
+    spec.title = title
+    spec.validation_status = "Warning"
+    spec.validation_errors = []
+    if expected_status is not None:
+        spec.assertions.expected_status = expected_status
+    if request_path is not None:
+        spec.request.path = request_path
+    if request_body is not None:
+        spec.request.body = request_body
+    if request_query is not None:
+        spec.request.query = request_query
+    if prerequisites is not None:
+        spec.prerequisites = prerequisites
+    if test_type == "negative":
+        spec.extract_vars = {}
+        spec.assertions.expected_headers = {}
+        spec.assertions.business_check = None
+        if base.extract_vars:
+            spec.teardown = None
+        if spec.assertions.expected_status == 422:
+            spec.assertions.expected_body_fields = {
+                "error.code": "VALIDATION_ERROR"
+            }
+        elif error_code:
+            spec.assertions.expected_body_fields = {"error.code": error_code}
+    return spec
+
+
+def _schema_branch(schema: Dict[str, Any]) -> Dict[str, Any]:
+    branches = schema.get("anyOf")
+    if isinstance(branches, list):
+        for branch in branches:
+            if isinstance(branch, dict) and branch.get("type") != "null":
+                return branch
+    return schema
+
+
+def _mini_shop_template_candidates(
+    endpoint: EndpointModel,
+    base: DeclarativeTestSpec,
+) -> List[DeclarativeTestSpec]:
+    candidates: List[DeclarativeTestSpec] = []
+    body_schema = endpoint.body_schema or {}
+    body_properties = body_schema.get("properties") or {}
+    params_schema = endpoint.params_schema or {}
+    op_id = (endpoint.rules_json or {}).get("_operation_id") or endpoint.method
+    response_codes = (endpoint.rules_json or {}).get("_response_schemas") or {}
+
+    def add(
+        scenario_id: str,
+        test_type: str,
+        field_path: str,
+        title: str,
+        *,
+        status: Optional[int] = None,
+        path: Optional[str] = None,
+        body: Optional[Dict[str, Any]] = None,
+        query: Optional[Dict[str, Any]] = None,
+        prerequisites: Optional[List[PrerequisiteStep]] = None,
+        error_code: Optional[str] = None,
+    ) -> None:
+        candidate = _mini_shop_scenario(
+            base,
+            scenario_id,
+            test_type,
+            field_path,
+            f"MiniShop: {title}",
+            expected_status=status,
+            request_path=path,
+            request_body=body,
+            request_query=query,
+            prerequisites=prerequisites,
+            error_code=error_code,
+        )
+        candidates.append(candidate)
+
+    for param_name, param_meta in params_schema.items():
+        if not isinstance(param_meta, dict):
+            continue
+        schema = _schema_branch(param_meta.get("schema") or param_meta)
+        if param_meta.get("in") == "path" and schema.get("format") == "uuid":
+            variable_name = re.sub(r"(?<!^)(?=[A-Z])", "_", param_name).lower()
+            placeholder = "{{" + variable_name + "}}"
+            path_template = base.request.path
+            malformed_ids = [
+                ("uuid-text", "not-a-valid-uuid"),
+                ("uuid-short", "00000000"),
+                ("uuid-no-hyphens", "00000000000040008000000000009999"),
+                ("uuid-wrong-separators", "00000000_0000_4000_8000_000000009999"),
+                ("uuid-invalid-hex", "00000000-0000-4000-8000-00000000999g"),
+                ("uuid-short-group", "00000000-0000-4000-8000-00000000999"),
+                ("uuid-extra-suffix", "00000000-0000-4000-8000-000000009999-extra"),
+                ("uuid-nonhex", "zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz"),
+            ]
+            for suffix, bad_id in malformed_ids:
+                target_path = path_template.replace(placeholder, bad_id)
+                target_path = target_path.replace("{" + param_name + "}", bad_id)
+                add(
+                    f"{param_name}-{suffix}",
+                    "negative",
+                    f"path.{param_name}",
+                    f"{param_name} có định dạng UUID {suffix}",
+                    status=422,
+                    path=target_path,
+                )
+        elif param_meta.get("in") == "query":
+            query_schema = schema
+            query_name = param_name
+            valid_values: List[tuple[str, Any]] = []
+            if query_schema.get("type") == "string" and query_name.lower() == "sku":
+                valid_values.extend(
+                    [
+                        ("known-sku", "MUG-01"),
+                        ("unknown-sku", "NO-SUCH-{{timestamp}}"),
+                        ("case-variation", "mug-01"),
+                        ("prefix-only", "MUG"),
+                    ]
+                )
+            if query_schema.get("type") == "string" and not query_schema.get("format"):
+                valid_values.extend(_boundary_values_from_schema(query_schema))
+            for suffix, value in valid_values:
+                query = dict(base.request.query or {})
+                query[query_name] = value
+                add(
+                    f"{query_name}-{suffix}",
+                    "positive" if suffix in {
+                        "known-sku",
+                        "unknown-sku",
+                        "case-variation",
+                        "prefix-only",
+                    } else "boundary",
+                    f"query.{query_name}",
+                    f"query {query_name} với kịch bản {suffix}",
+                    query=query,
+                )
+
+            invalid_queries: List[tuple[str, Any]] = []
+            if query_schema.get("type") == "string":
+                if int(query_schema.get("minLength", 0)) > 0:
+                    invalid_queries.append(("empty", ""))
+                if "maxLength" in query_schema:
+                    invalid_queries.append(
+                        ("too-long", "x" * (int(query_schema["maxLength"]) + 1))
+                    )
+                if query_schema.get("pattern"):
+                    invalid_queries.append(("nul-character", "\x00"))
+                invalid_type = _invalid_value_for_schema(query_schema)
+                if invalid_type is not None:
+                    invalid_queries.append(("wrong-type", invalid_type))
+            for suffix, value in invalid_queries:
+                query = dict(base.request.query or {})
+                query[query_name] = value
+                add(
+                    f"{query_name}-invalid-{suffix}",
+                    "negative",
+                    f"query.{query_name}",
+                    f"query {query_name} không hợp lệ ({suffix})",
+                    status=422,
+                    query=query,
+                )
+
+    required_fields = set(body_schema.get("required") or [])
+    for field_name, raw_schema in body_properties.items():
+        if not isinstance(raw_schema, dict):
+            continue
+        schema = _schema_branch(raw_schema)
+        field_path = f"body.{field_name}"
+        body = dict(base.request.body) if isinstance(base.request.body, dict) else {}
+        if field_name not in body:
+            body[field_name] = _sample_value_from_schema(field_name, schema)
+
+        if schema.get("type") == "string" and not schema.get("format"):
+            for suffix, value in _boundary_values_from_schema(schema):
+                boundary_body = dict(body)
+                boundary_body[field_name] = value
+                add(
+                    f"{field_name}-{suffix}",
+                    "boundary",
+                    field_path,
+                    f"{field_name} tại ngưỡng {suffix}",
+                    body=boundary_body,
+                )
+
+        if field_name in required_fields:
+            missing_body = dict(body)
+            missing_body.pop(field_name, None)
+            add(
+                f"{field_name}-missing",
+                "negative",
+                field_path,
+                f"thiếu trường bắt buộc {field_name}",
+                status=422,
+                body=missing_body,
+            )
+
+        invalid_values: List[tuple[str, Any]] = []
+        if schema.get("format") == "uuid":
+            invalid_values.extend(
+                [
+                    ("malformed-uuid", "not-a-valid-uuid"),
+                    ("short-uuid", "00000000"),
+                    ("uuid-without-hyphens", "00000000000040008000000000009999"),
+                    ("uuid-wrong-separators", "00000000_0000_4000_8000_000000009999"),
+                    ("uuid-invalid-hex", "00000000-0000-4000-8000-00000000999g"),
+                    ("uuid-short-group", "00000000-0000-4000-8000-00000000999"),
+                    ("uuid-extra-suffix", "00000000-0000-4000-8000-000000009999-extra"),
+                    ("uuid-nonhex", "zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz"),
+                ]
+            )
+        elif schema.get("format") == "email":
+            invalid_values.append(("invalid-email", "not-an-email"))
+        elif schema.get("type") == "string":
+            if int(schema.get("minLength", 0)) > 0:
+                invalid_values.append(("too-short", ""))
+            if "maxLength" in schema:
+                invalid_values.append(
+                    ("too-long", "x" * (int(schema["maxLength"]) + 1))
+                )
+            if schema.get("pattern"):
+                invalid_values.append(("pattern-mismatch", "\x00"))
+        elif schema.get("type") in {"integer", "number"}:
+            if "minimum" in schema:
+                invalid_values.append(
+                    ("below-minimum", schema["minimum"] - 1)
+                )
+            if "maximum" in schema:
+                invalid_values.append(
+                    ("above-maximum", schema["maximum"] + 1)
+                )
+
+        invalid_type = _invalid_value_for_schema(schema)
+        if invalid_type is not None:
+            invalid_values.append(("wrong-type", invalid_type))
+        for suffix, value in invalid_values:
+            invalid_body = dict(body)
+            invalid_body[field_name] = value
+            add(
+                f"{field_name}-{suffix}",
+                "negative",
+                field_path,
+                f"{field_name} không hợp lệ ({suffix})",
+                status=422,
+                body=invalid_body,
+            )
+
+    if body_properties and body_schema.get("additionalProperties") is False:
+        extra_body = (
+            dict(base.request.body) if isinstance(base.request.body, dict) else {}
+        )
+        extra_body["__unexpected_field__"] = "not-allowed"
+        add(
+            "body-additional-property",
+            "negative",
+            "body.__unexpected_field__",
+            "body chứa trường không được khai báo",
+            status=422,
+            body=extra_body,
+        )
+
+    if op_id == "createCustomer" and "409" in response_codes:
+        duplicate_body = (
+            dict(base.request.body) if isinstance(base.request.body, dict) else {}
+        )
+        duplicate_body["email"] = "{{unique_email}}"
+        duplicate_prerequisites = [
+            PrerequisiteStep(
+                action="POST /api/v1/customers",
+                headers={"Content-Type": "application/json"},
+                body={"name": "Existing Customer", "email": "{{unique_email}}"},
+                extract={"existing_customer_id": "$.customerId"},
+            )
+        ]
+        add(
+            "duplicate-email-conflict",
+            "negative",
+            "body.email",
+            "tạo khách hàng với email đã được đăng ký",
+            status=409,
+            body=duplicate_body,
+            prerequisites=duplicate_prerequisites,
+            error_code="EMAIL_ALREADY_EXISTS",
+        )
+
+    if op_id == "createOrder" and "409" in response_codes:
+        empty_cart_prerequisites = [
+            step.model_copy(deep=True)
+            for step in base.prerequisites
+            if not ("PUT /api/v1/carts/" in step.action and "/items/" in step.action)
+        ]
+        add(
+            "empty-cart-conflict",
+            "negative",
+            "body.cartId",
+            "tạo đơn hàng từ giỏ hàng trống",
+            status=409,
+            body=dict(base.request.body) if isinstance(base.request.body, dict) else {},
+            prerequisites=empty_cart_prerequisites,
+            error_code="CART_EMPTY",
+        )
+
+        duplicate_order_prerequisites = [
+            step.model_copy(deep=True) for step in base.prerequisites
+        ]
+        duplicate_order_prerequisites.append(
+            PrerequisiteStep(
+                action="POST /api/v1/orders",
+                headers={"Content-Type": "application/json"},
+                body=dict(base.request.body)
+                if isinstance(base.request.body, dict)
+                else {},
+                extract={"existing_order_id": "$.orderId"},
+            )
+        )
+        add(
+            "checked-out-cart-conflict",
+            "negative",
+            "body.cartId",
+            "tạo đơn hàng lần nữa từ giỏ hàng đã thanh toán",
+            status=409,
+            body=dict(base.request.body) if isinstance(base.request.body, dict) else {},
+            prerequisites=duplicate_order_prerequisites,
+            error_code="CART_ALREADY_CHECKED_OUT",
+        )
+
+    if op_id == "cancelOrder" and "409" in response_codes:
+        duplicate_cancel_prerequisites = [
+            step.model_copy(deep=True) for step in base.prerequisites
+        ]
+        duplicate_cancel_prerequisites.append(
+            PrerequisiteStep(
+                action="POST /api/v1/orders/{{order_id}}/cancel",
+                headers={},
+                body=None,
+                extract={},
+            )
+        )
+        add(
+            "already-cancelled-order",
+            "negative",
+            "state.order.status",
+            "hủy đơn hàng đã được hủy trước đó",
+            status=409,
+            prerequisites=duplicate_cancel_prerequisites,
+            error_code="ORDER_ALREADY_CANCELLED",
+        )
+
+    if op_id in {"getCart", "createOrder", "getOrder", "cancelOrder"}:
+        quantities = [1, 99] if op_id == "getCart" else [1, 2, 99]
+        for quantity in quantities:
+            quantity_prerequisites = [
+                step.model_copy(deep=True) for step in base.prerequisites
+            ]
+            found_item_setup = False
+            for step in quantity_prerequisites:
+                if "PUT /api/v1/carts/" in step.action and "/items/" in step.action:
+                    step.body = {"quantity": quantity}
+                    found_item_setup = True
+            if op_id == "getCart" and not found_item_setup:
+                quantity_prerequisites.extend(
+                    [_prereq_get_product(), _prereq_set_cart_item(quantity)]
+                )
+            elif not found_item_setup:
+                continue
+            add(
+                f"cart-quantity-{quantity}",
+                "boundary",
+                "prerequisites.body.quantity",
+                f"kiểm tra trạng thái giỏ/đơn hàng với quantity = {quantity}",
+                prerequisites=quantity_prerequisites,
+            )
+
+    if op_id == "setCartItem" and "409" in response_codes:
+        checked_out_prerequisites = [
+            step.model_copy(deep=True) for step in base.prerequisites
+        ]
+        checked_out_prerequisites.extend(
+            [
+                _prereq_set_cart_item(2),
+                PrerequisiteStep(
+                    action="POST /api/v1/orders",
+                    headers={"Content-Type": "application/json"},
+                    body={"cartId": "{{cart_id}}"},
+                    extract={"order_id": "$.orderId"},
+                ),
+            ]
+        )
+        add(
+            "checked-out-cart-item-conflict",
+            "negative",
+            "state.cart.status",
+            "cập nhật sản phẩm trong giỏ hàng đã thanh toán",
+            status=409,
+            body=dict(base.request.body) if isinstance(base.request.body, dict) else {},
+            prerequisites=checked_out_prerequisites,
+            error_code="CART_ALREADY_CHECKED_OUT",
+        )
+
+    if "404" in response_codes:
+        for param_name, param_meta in params_schema.items():
+            if not isinstance(param_meta, dict) or param_meta.get("in") != "path":
+                continue
+            schema = _schema_branch(param_meta.get("schema") or param_meta)
+            if schema.get("format") != "uuid":
+                continue
+            variable_name = re.sub(r"(?<!^)(?=[A-Z])", "_", param_name).lower()
+            placeholder = "{{" + variable_name + "}}"
+            target_path = base.request.path.replace(
+                placeholder, "00000000-0000-4000-8000-000000009999"
+            )
+            target_path = target_path.replace(
+                "{" + param_name + "}", "00000000-0000-4000-8000-000000009999"
+            )
+            add(
+                f"{param_name}-valid-unknown-uuid",
+                "negative",
+                f"path.{param_name}",
+                f"{param_name} UUID hợp lệ nhưng không tồn tại",
+                status=404,
+                path=target_path,
+            )
+
+    candidates.sort(
+        key=lambda candidate: (
+            candidate.assertions.expected_status != 409,
+            candidate.test_type != "boundary",
+            candidate.assertions.expected_status != 404,
+        )
+    )
+    return candidates
+
+
+def _ensure_minimum_endpoint_tests(
+    endpoint: EndpointModel,
+    generated_specs: List[DeclarativeTestSpec],
+) -> List[DeclarativeTestSpec]:
+    specs = _deduplicate_specs(generated_specs)
+    if len(specs) >= MIN_TESTS_PER_ENDPOINT:
+        return specs
+
+    fallback_specs = _rule_based_fallback_tests(endpoint)
+    for fallback_spec in fallback_specs:
+        if len(specs) >= MIN_TESTS_PER_ENDPOINT:
+            break
+        if validator is not None:
+            status, _ = validator.validate_single_test_spec(fallback_spec, endpoint)
+            if status == "Invalid Schema":
+                continue
+        specs = _deduplicate_specs(specs + [fallback_spec])
+
+    base = next(
+        (spec for spec in fallback_specs if spec.test_type == "positive"),
+        next((spec for spec in specs if spec.test_type == "positive"), None),
+    )
+    if base is None:
+        return specs
+
+    for candidate in _mini_shop_template_candidates(endpoint, base):
+        if len(specs) >= MIN_TESTS_PER_ENDPOINT:
+            break
+        if validator is not None:
+            status, _ = validator.validate_single_test_spec(candidate, endpoint)
+            if status == "Invalid Schema":
+                continue
+        specs = _deduplicate_specs(specs + [candidate])
+
+    if len(specs) < MIN_TESTS_PER_ENDPOINT:
+        logger.warning(
+            "Only generated %d of %d target test cases for %s %s from available rules.",
+            len(specs),
+            MIN_TESTS_PER_ENDPOINT,
+            endpoint.method,
+            endpoint.path,
+        )
+    return specs
 
 
 def _generate_for_single_endpoint(
@@ -562,6 +1286,8 @@ def _generate_for_single_endpoint(
 
     if not generated_specs:
         generated_specs = _rule_based_fallback_tests(endpoint)
+
+    generated_specs = _ensure_minimum_endpoint_tests(endpoint, generated_specs)
 
     if validator is None:
         return _deduplicate_specs(generated_specs)

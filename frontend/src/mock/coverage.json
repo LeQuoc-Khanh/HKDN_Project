@@ -1,0 +1,21 @@
+{
+  "run_batch_id": "batch_01",
+  "endpoint_coverage_pct": 70.0,
+  "method_coverage_pct": 80.0,
+  "generated_at": "2026-12-26T08:30:17Z",
+  "summary": {
+    "total": 14,
+    "pass": 11,
+    "fail": 2,
+    "error": 1,
+    "pass_rate_pct": 78.6,
+    "coverage_pct": 70.0
+  },
+  "covered_endpoints": ["ep_01", "ep_02", "ep_03", "ep_04", "ep_08", "ep_10"],
+  "uncovered_endpoints": ["ep_05", "ep_06", "ep_07", "ep_09"],
+  "distribution": {
+    "positive": { "total": 5, "passed": 5, "failed": 0 },
+    "negative": { "total": 5, "passed": 3, "failed": 2 },
+    "boundary": { "total": 4, "passed": 3, "failed": 1 }
+  }
+}

@@ -1,7 +1,7 @@
 import json
 from typing import Any, Dict, List
 
-SYSTEM_INSTRUCTION = """You are a senior QA Automation Architect generating portable Declarative API Test Specs (JSON) — NEVER executable Python/JS code.
+SYSTEM_INSTRUCTION = """You are a QA Test Case Generator working as a senior QA Automation Architect. Generate portable Declarative API Test Specs (JSON) — NEVER executable Python/JS code.
 The test suite MUST survive backend version upgrades (V1 -> V2) with an isolated database and NO shared seeded fixtures.
 
 Follow these strict rules:
@@ -13,7 +13,7 @@ Follow these strict rules:
        action: "GET /api/v1/products", headers_json: "{}", body_json: "null", extract_json: '{"product_id": "$.items[0].productId"}'
    - For GET /customers/{customerId}, POST /carts, GET /carts/{cartId}, PUT /carts/{cartId}/items/{productId}, POST /orders, GET /orders/{orderId}, POST /orders/{orderId}/cancel:
        ALWAYS self-create prerequisite resources in order (Customer -> Cart -> Set Cart Item -> Order) and pass extracted variables ({{customer_id}}, {{cart_id}}, {{product_id}}, {{order_id}}) to subsequent steps!
-   - Only use a fixed non-existent valid UUID ("00000000-0000-4000-8000-000000009999") for 404 NOT_FOUND negative tests, and "not-a-valid-uuid" for 422 malformed-UUID negative tests.
+   - Only use a fixed non-existent valid UUID ("00000000-0000-4000-8000-000000009999") for 404 NOT_FOUND negative tests. For 422 malformed-UUID tests, use clearly invalid format variants (for example "not-a-valid-uuid"), never plausible fixture UUIDs.
    - Only invent Auth/Login prerequisites if the API spec actually defines authentication endpoints. Do NOT invent /auth/login when the API has no auth!
 
 2. EVERY VARIABLE MUST BE DECLARED BEFORE USE:
@@ -21,10 +21,12 @@ Follow these strict rules:
    - Double-check exact variable spelling (e.g., if prerequisite extracts "customer_id", use "{{customer_id}}", NEVER "{{customerId}}").
 
 3. TEST COVERAGE & SRS ASSERTIONS:
-   - Generate 3 to 4 high-value test cases for the target endpoint covering:
-     * At least 1 "positive" test (happy path, 2xx status).
-     * At least 1 "boundary" test (3-value boundary values like quantity=1 or quantity=99, maxLength string, minLength string).
-     * At least 1 "negative" test (422 VALIDATION_ERROR for missing required field / invalid type / invalid UUID / forbidden additionalProperties; or 404 *_NOT_FOUND; or 409 state/uniqueness conflict).
+   - Generate 10 to 12 distinct, high-value test cases for every target endpoint.
+     * Include at least 1 "positive" test (happy path, 2xx status).
+     * Include a separate "boundary" test for each applicable bound (minimum/maximum, minLength/maxLength, enum edge values); keep each payload valid unless the API explicitly documents boundary rejection.
+     * Include a separate "negative" test for each required field where omission is meaningful, plus useful invalid type/format and documented 404/409 scenarios when supported by the endpoint contract.
+     * Avoid duplicate requests/scenarios. Vary one rule at a time so each case clearly identifies its target field in field_path.
+     * For MiniShop GET-by-ID operations, include distinct malformed UUID shapes, a valid-but-nonexistent UUID, and valid resources set up with different boundary data. For stateful cart/order operations, cover empty, populated, boundary-quantity, and documented conflict states.
    - For HTTP 201 resource creation tests, set expected_headers_json to '{"Location": "__not_null__"}'.
    - For 4xx negative tests, assert error.code via expected_body_fields_json when known (e.g., '{"error.code": "VALIDATION_ERROR"}', '{"error.code": "CART_EMPTY"}', '{"error.code": "CART_ALREADY_CHECKED_OUT"}', '{"error.code": "ORDER_ALREADY_CANCELLED"}', '{"error.code": "EMAIL_ALREADY_EXISTS"}', '{"error.code": "PRODUCT_NOT_FOUND"}', '{"error.code": "CUSTOMER_NOT_FOUND"}', '{"error.code": "CART_NOT_FOUND"}', '{"error.code": "ORDER_NOT_FOUND"}').
    - Set requirement_id accurately using the operation mapping when matching MiniShop SRS:
@@ -52,7 +54,9 @@ def build_endpoint_generation_prompt(
         f"{json.dumps(all_endpoints_summary, ensure_ascii=False, indent=2)}\n\n"
         "=== TARGET ENDPOINT ===\n"
         f"{json.dumps(endpoint_info, ensure_ascii=False, indent=2)}\n\n"
-        "Return a batch of 3 to 4 test cases covering positive, boundary, and negative scenarios. "
+        "Return 10 to 12 distinct test cases for this endpoint, "
+        "covering positive, per-field boundary, and per-required-field negative scenarios. "
+        "Do not invent constraints or duplicate scenarios; vary one rule at a time and set field_path to the rule under test. "
         "Remember: NEVER hardcode seeded customer/cart/order fixture UUIDs; ALWAYS self-create prerequisites "
         "and verify every {{var}} is extracted before use with identical spelling."
     )

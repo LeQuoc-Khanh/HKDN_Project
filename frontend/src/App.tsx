@@ -5,7 +5,7 @@ import {
   Compass,
   FlaskConical,
   RefreshCw,
-  ShieldCheck,
+  Layers,
 } from "lucide-react";
 import { ApiExplorerPage } from "./pages/ApiExplorerPage";
 import { ExecutionDashboardPage } from "./pages/ExecutionDashboardPage";
@@ -22,7 +22,7 @@ import type {
 type TabKey = "explorer" | "studio" | "dashboard";
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<TabKey>("explorer");
+  const [activeTab, setActiveTab] = useState<TabKey>("dashboard");
   const [backendOnline, setBackendOnline] = useState<boolean | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
@@ -83,7 +83,8 @@ export default function App() {
   }, [loadSpecData]);
 
   useEffect(() => {
-    bootstrap();
+    if (location.protocol !== "file:") bootstrap();
+    else setBackendOnline(false);
   }, [bootstrap]);
 
   const handleSelectSpec = async (specId: string) => {
@@ -120,6 +121,8 @@ export default function App() {
 
   const handleGenerateTests = async (endpointIds: string[]) => {
     if (!activeSpecId) return;
+    if (tests.some(t => endpointIds.includes(t.endpoint_id)) &&
+        !window.confirm("Sinh lại test có thể thay thế test cũ của các API đã chọn. Tiếp tục?")) return;
     setGenerating(true);
     setErrorMsg(null);
     try {
@@ -184,6 +187,8 @@ export default function App() {
 
   const handleRunTests = async (testIds: string[]) => {
     if (!activeSpecId) return;
+    if (!testIds.length || running) return;
+    if (!window.confirm(`Gửi ${testIds.length} test đến ${targetBaseUrl || "backend mặc định"}? Các bước có thể tạo hoặc thay đổi dữ liệu.`)) return;
     setRunning(true);
     setErrorMsg(null);
     try {
@@ -214,136 +219,34 @@ export default function App() {
     }
   };
 
-  const navItems: { key: TabKey; label: string; sub: string; icon: any; count?: number }[] = [
-    {
-      key: "explorer",
-      label: "API Explorer",
-      sub: "Import & Parse Swagger",
-      icon: Compass,
-      count: endpoints.length,
-    },
-    {
-      key: "studio",
-      label: "AI Test Case Studio",
-      sub: "Generate & Validation Gate",
-      icon: FlaskConical,
-      count: tests.length,
-    },
-    {
-      key: "dashboard",
-      label: "Execution Dashboard",
-      sub: "Run Live & 3-Tier Report",
-      icon: Activity,
-      count: activeRun?.summary.total,
-    },
-  ];
-
+  const offline = location.protocol === "file:";
+  const tabs = [
+    {id:"explorer", name:"API Explorer", icon:Compass},
+    {id:"studio", name:"AI Test Case Studio", icon:FlaskConical},
+    {id:"dashboard", name:"Execution Dashboard", icon:Activity}
+  ] as const;
   return (
-    <div className="flex min-h-screen flex-col bg-slate-50 lg:flex-row">
-      {/* Sidebar */}
-      <aside className="flex w-full flex-col border-b border-slate-800 bg-slate-950 text-slate-100 lg:w-64 lg:shrink-0 lg:border-r lg:border-b-0">
-        <div className="flex items-center gap-2.5 border-b border-slate-800 px-5 py-4">
-          <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-indigo-600 text-white">
-            <ShieldCheck className="h-5 w-5" />
-          </div>
-          <div>
-            <div className="text-sm font-bold tracking-tight">API Test Platform</div>
-            <div className="text-[11px] text-slate-400">Generate · Validate · Execute</div>
-          </div>
-        </div>
-
-        <nav className="flex flex-1 flex-row gap-1 overflow-x-auto p-3 lg:flex-col">
-          {navItems.map((item) => {
-            const Icon = item.icon;
-            const active = activeTab === item.key;
-            return (
-              <button
-                key={item.key}
-                type="button"
-                onClick={() => setActiveTab(item.key)}
-                className={`flex items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-left transition ${
-                  active
-                    ? "bg-indigo-600 text-white shadow-sm"
-                    : "text-slate-300 hover:bg-slate-900 hover:text-white"
-                }`}
-              >
-                <div className="flex items-center gap-2.5">
-                  <Icon className="h-4 w-4 shrink-0" />
-                  <div>
-                    <div className="text-xs font-semibold">{item.label}</div>
-                    <div
-                      className={`hidden text-[10px] lg:block ${
-                        active ? "text-indigo-100" : "text-slate-400"
-                      }`}
-                    >
-                      {item.sub}
-                    </div>
-                  </div>
-                </div>
-                {item.count !== undefined && item.count > 0 && (
-                  <span
-                    className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
-                      active ? "bg-indigo-500 text-white" : "bg-slate-800 text-slate-300"
-                    }`}
-                  >
-                    {item.count}
-                  </span>
-                )}
-              </button>
-            );
-          })}
-        </nav>
-
-        <div className="border-t border-slate-800 px-4 py-3 text-xs">
-          <div className="flex items-center justify-between">
-            <span className="flex items-center gap-2 text-slate-400">
-              <span
-                className={`h-2 w-2 rounded-full ${
-                  backendOnline === true
-                    ? "bg-emerald-400"
-                    : backendOnline === false
-                    ? "bg-rose-500"
-                    : "bg-amber-400"
-                }`}
-              />
-              Backend FastAPI
-            </span>
-            <button
-              type="button"
-              onClick={bootstrap}
-              className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-white"
-              title="Làm mới kết nối"
-            >
-              <RefreshCw className="h-3.5 w-3.5" />
+    <div className="lab">
+      <header className="mast">
+        <div className="frame mast-in">
+          <div className="brand"><span><Layers size={23}/></span>API<span className="accent">Lab</span></div>
+          <nav>{tabs.filter(t=>!offline||t.id==="dashboard").map(({id,name,icon:Icon}) =>
+            <button key={id} aria-current={activeTab===id?"page":undefined} onClick={()=>setActiveTab(id)}>
+              <Icon size={17}/>{name}
             </button>
-          </div>
-          <div className="mt-1 truncate text-[10px] text-slate-500">
-            Target: {targetBaseUrl}
-          </div>
+          )}</nav>
+          <button className="connection" disabled={offline} title={offline?"Bản xem thử ngoại tuyến":"Làm mới kết nối"} onClick={bootstrap}>
+            <i className={backendOnline?"online":""}/>{backendOnline===null?"Đang kết nối":backendOnline?"FastAPI online":"Offline"}{!offline&&<RefreshCw size={14}/>}
+          </button>
         </div>
-      </aside>
-
-      {/* Main Content */}
-      <main className="flex-1 overflow-y-auto p-5 lg:p-7">
-        <div className="mx-auto max-w-7xl space-y-4">
-          <header className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h1 className="text-xl font-bold text-slate-900">
-                {activeTab === "explorer" && "API Explorer"}
-                {activeTab === "studio" && "AI Test Case Studio"}
-                {activeTab === "dashboard" && "Execution Dashboard"}
-              </h1>
-              <p className="text-xs text-slate-500">
-                {activeTab === "explorer" &&
-                  "Import Swagger V1, kiểm tra schema/rules và chọn endpoints để AI sinh Declarative Test Spec."}
-                {activeTab === "studio" &&
-                  "Duyệt test case qua Static Validation Gate (Valid / Warning / Invalid Schema), sửa JSON và đẩy chạy thật."}
-                {activeTab === "dashboard" &&
-                  "Theo dõi kết quả thực thi trên Backend V1 theo 3 tầng Assertion, Teardown và độ phủ (Coverage)."}
-              </p>
-            </div>
-          </header>
-
+      </header>
+      <main className="frame content">
+        <div className="space-y-5">
+          {activeTab!=="dashboard" && <div className="heading">
+            <div><h1>{activeTab==="explorer"?"API Explorer":"AI Test Case Studio"}</h1>
+            <p>{activeTab==="explorer"?"Nạp đặc tả OpenAPI và chọn các API cần kiểm thử.":"Kiểm tra dữ liệu và chọn test để chạy trên Backend V1."}</p></div>
+            {activeTab==="studio" && <button className="primary" onClick={()=>setActiveTab("explorer")}>Chọn API để sinh test</button>}
+          </div>}
           {errorMsg && (
             <div className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 p-3.5 text-xs text-rose-800">
               <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-600" />
@@ -393,6 +296,9 @@ export default function App() {
 
           {activeTab === "dashboard" && (
             <ExecutionDashboardPage
+              onPrepare={()=>setActiveTab(tests.length?"studio":"explorer")}
+              onReview={()=>setActiveTab("studio")}
+              specName={specs.find(s=>s.spec_id===runBatches.find(b=>b.run_batch_id===activeRun?.run_batch_id)?.spec_id)?.name || "Báo cáo kiểm thử"}
               targetBaseUrl={targetBaseUrl}
               onChangeTargetBaseUrl={setTargetBaseUrl}
               runBatches={runBatches}
