@@ -1,5 +1,8 @@
+from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
+import re
+import time
 import uuid
 from typing import Any, Dict, List, Literal, Optional
 
@@ -22,18 +25,19 @@ from app.schemas.contracts import (
     RequestSpec,
     TeardownSpec,
 )
+
 try:
     from app.services import validator
 except ImportError:
     validator = None  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
+MIN_TESTS_PER_ENDPOINT = 10
+MAX_FALLBACK_TESTS = 12
 
 
 # ==========================================
 # GEMINI-SAFE STRUCTURED OUTPUT DTOs
-# (Uses JSON-encoded strings for arbitrary dict fields to avoid Gemini's
-#  non-empty OBJECT property restriction.)
 # ==========================================
 class PrerequisiteDTO(BaseModel):
     action: str = Field(..., description="e.g. 'POST /api/v1/customers'")
@@ -56,6 +60,7 @@ class TeardownDTO(BaseModel):
 
 
 class GeneratedTestCaseDTO(BaseModel):
+    requirement_id: Optional[str] = Field(default=None, description="e.g. 'FR-08', 'D06'")
     field_path: str = Field(..., description="e.g. 'body.quantity' or 'path.productId'")
     test_type: Literal["positive", "negative", "boundary"]
     title: str
@@ -68,6 +73,8 @@ class GeneratedTestCaseDTO(BaseModel):
     extract_vars_json: str = Field(default="{}")
     expected_status: int
     schema_check: bool = True
+    expected_headers_json: str = Field(default="{}")
+    expected_body_fields_json: str = Field(default="{}")
     business_check: Optional[BusinessCheckDTO] = None
     teardown: Optional[TeardownDTO] = None
 
@@ -110,6 +117,8 @@ def _dto_to_declarative_spec(
     req_query = _safe_json_loads(dto.query_json, {})
     req_body = _safe_json_loads(dto.body_json, None)
     extract_vars = _safe_json_loads(dto.extract_vars_json, {})
+    exp_headers = _safe_json_loads(dto.expected_headers_json, {})
+    exp_body_fields = _safe_json_loads(dto.expected_body_fields_json, {})
 
     business_check = None
     if dto.business_check:
@@ -130,10 +139,17 @@ def _dto_to_declarative_spec(
             headers=td_headers if isinstance(td_headers, dict) else {},
         )
 
+    op_id = (endpoint.rules_json or {}).get("_operation_id") or f"{endpoint.method}_{endpoint.path}"
+    field_path = dto.field_path or "request.*"
+    stable_key = f"{op_id}::{dto.test_type}::{field_path}"
+
     return DeclarativeTestSpec(
         test_id=str(uuid.uuid4()),
         endpoint_id=endpoint.id,
-        field_path=dto.field_path or "request.*",
+        stable_key=stable_key,
+        operation_id=op_id,
+        requirement_id=dto.requirement_id,
+        field_path=field_path,
         rule_hash=endpoint.rule_hash,
         test_type=dto.test_type,
         title=dto.title,
@@ -149,6 +165,8 @@ def _dto_to_declarative_spec(
         assertions=AssertionsSpec(
             expected_status=dto.expected_status,
             schema_check=dto.schema_check,
+            expected_headers=exp_headers if isinstance(exp_headers, dict) else {},
+            expected_body_fields=exp_body_fields if isinstance(exp_body_fields, dict) else {},
             business_check=business_check,
         ),
         teardown=teardown,
@@ -161,11 +179,11 @@ def _endpoint_prompt_payload(endpoint: EndpointModel) -> Dict[str, Any]:
     rules = dict(endpoint.rules_json or {})
     response_codes = sorted((rules.get("_response_schemas") or {}).keys())
     return {
+        "operation_id": rules.get("_operation_id", ""),
         "method": endpoint.method,
         "path": endpoint.path,
         "summary": endpoint.summary,
         "description": rules.get("_description", ""),
-        "examples": rules.get("_examples", {}),
         "params_schema": endpoint.params_schema or {},
         "body_schema": endpoint.body_schema or {},
         "response_status_codes": response_codes,
@@ -178,11 +196,11 @@ def _build_all_endpoints_summary(all_endpoints: List[EndpointModel]) -> List[Dic
         rules = ep.rules_json or {}
         summary.append(
             {
+                "operation_id": rules.get("_operation_id", ""),
                 "method": ep.method,
                 "path": ep.path,
                 "summary": ep.summary,
-                "description": rules.get("_description", ""),
-                "examples": rules.get("_examples", {}),
+                "body_schema": ep.body_schema or {},
                 "response_codes": sorted((rules.get("_response_schemas") or {}).keys()),
             }
         )
@@ -192,16 +210,31 @@ def _build_all_endpoints_summary(all_endpoints: List[EndpointModel]) -> List[Dic
 def _call_gemini_model(
     client: genai.Client, model_name: str, prompt: str
 ) -> List[GeneratedTestCaseDTO]:
-    response = client.models.generate_content(
-        model=model_name,
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            system_instruction=SYSTEM_INSTRUCTION,
-            response_mime_type="application/json",
-            response_schema=GeneratedTestBatchDTO,
-            temperature=0.2,
-        ),
-    )
+    config_kwargs: Dict[str, Any] = {
+        "system_instruction": SYSTEM_INSTRUCTION,
+        "response_mime_type": "application/json",
+        "response_schema": GeneratedTestBatchDTO,
+        "temperature": 0.2,
+    }
+    try:
+        response = client.models.generate_content(
+            model=model_name,
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                **config_kwargs,
+                thinking_config=types.ThinkingConfig(thinking_budget=256),
+            ),
+        )
+    except Exception as exc:
+        if "thinking" in str(exc).lower() or "400" in str(exc):
+            response = client.models.generate_content(
+                model=model_name,
+                contents=prompt,
+                config=types.GenerateContentConfig(**config_kwargs),
+            )
+        else:
+            raise
+
     if response.parsed is not None:
         batch = GeneratedTestBatchDTO.model_validate(response.parsed)
         return batch.test_cases
@@ -214,27 +247,109 @@ def _call_gemini_model(
 def _call_gemini_structured(prompt: str) -> List[GeneratedTestCaseDTO]:
     client = genai.Client(api_key=settings.GEMINI_API_KEY)
     candidates = list(
-        dict.fromkeys([settings.GEMINI_MODEL, "gemini-3.5-flash-lite", "gemini-2.5-flash"])
+        dict.fromkeys(
+            [
+                settings.GEMINI_MODEL,
+                "gemini-3.5-flash",
+                "gemini-3.5-flash-lite",
+                "gemini-3.1-flash-lite",
+            ]
+        )
     )
     last_exc: Optional[Exception] = None
     for model_name in candidates:
-        try:
-            return _call_gemini_model(client, model_name, prompt)
-        except Exception as exc:
-            last_exc = exc
-            if "404" in str(exc) or "NOT_FOUND" in str(exc):
-                logger.info("Model %s not available, trying next candidate...", model_name)
-                continue
-            raise
+        for attempt in range(3):
+            try:
+                return _call_gemini_model(client, model_name, prompt)
+            except Exception as exc:
+                last_exc = exc
+                msg = str(exc)
+                if "404" in msg or "NOT_FOUND" in msg:
+                    logger.info("Model %s not available, trying next candidate...", model_name)
+                    break
+                if "PerDay" in msg or "GenerateRequestsPerDay" in msg:
+                    logger.info(
+                        "Model %s daily quota exhausted, failing over to next model...",
+                        model_name,
+                    )
+                    break
+                if ("429" in msg or "RESOURCE_EXHAUSTED" in msg or "503" in msg) and attempt < 2:
+                    wait_sec = 2.0 * (attempt + 1)
+                    logger.info("Gemini transient/rate-limit error, retrying in %.1fs...", wait_sec)
+                    time.sleep(wait_sec)
+                    continue
+                if "429" in msg or "RESOURCE_EXHAUSTED" in msg:
+                    break
+                raise
     if last_exc:
         raise last_exc
     return []
 
 
+def _needs_auto_heal(spec: DeclarativeTestSpec) -> bool:
+    if spec.validation_status == "Invalid Schema":
+        return True
+    if spec.validation_status == "Warning":
+        return any(
+            (
+                "biến" in err.lower()
+                or "chưa được trích xuất" in err.lower()
+                or "chưa được khai báo" in err.lower()
+            )
+            for err in spec.validation_errors
+        )
+    return False
+
+
 # ==========================================
-# DETERMINISTIC RULE-BASED FALLBACK GENERATOR
-# (Guarantees zero downtime if Gemini key is absent or rate-limited)
+# SELF-PROVISIONING RULE-BASED FALLBACK GENERATOR
+# (Never hardcodes seeded customer/cart/order fixture UUIDs!)
 # ==========================================
+def _prereq_get_product() -> PrerequisiteStep:
+    return PrerequisiteStep(
+        action="GET /api/v1/products",
+        headers={},
+        body=None,
+        extract={"product_id": "$.items[0].productId"},
+    )
+
+
+def _prereq_create_customer() -> PrerequisiteStep:
+    return PrerequisiteStep(
+        action="POST /api/v1/customers",
+        headers={"Content-Type": "application/json"},
+        body={"name": "Auto QA Customer", "email": "{{unique_email}}"},
+        extract={"customer_id": "$.customerId"},
+    )
+
+
+def _prereq_create_cart() -> PrerequisiteStep:
+    return PrerequisiteStep(
+        action="POST /api/v1/carts",
+        headers={"Content-Type": "application/json"},
+        body={"customerId": "{{customer_id}}"},
+        extract={"cart_id": "$.cartId"},
+    )
+
+
+def _prereq_set_cart_item(quantity: int = 2) -> PrerequisiteStep:
+    return PrerequisiteStep(
+        action="PUT /api/v1/carts/{{cart_id}}/items/{{product_id}}",
+        headers={"Content-Type": "application/json"},
+        body={"quantity": quantity},
+        extract={},
+    )
+
+
+def _prereq_create_order() -> PrerequisiteStep:
+    return PrerequisiteStep(
+        action="POST /api/v1/orders",
+        headers={"Content-Type": "application/json"},
+        body={"cartId": "{{cart_id}}"},
+        extract={"order_id": "$.orderId"},
+    )
+
+
 def _sample_value_from_schema(prop_name: str, schema: Dict[str, Any]) -> Any:
     if not isinstance(schema, dict):
         return "sample"
@@ -253,35 +368,166 @@ def _sample_value_from_schema(prop_name: str, schema: Dict[str, Any]) -> Any:
     if fmt == "email":
         return "{{unique_email}}"
     if fmt == "uuid":
-        return "00000000-0000-4000-8000-000000000101"
+        return "{{uuid}}"
     return f"Test {prop_name}"
+
+
+def _boundary_values_from_schema(schema: Dict[str, Any]) -> List[tuple[str, Any]]:
+    if not isinstance(schema, dict) or "const" in schema:
+        return []
+    if isinstance(schema.get("enum"), list):
+        values = schema["enum"]
+        if not values:
+            return []
+        candidates = [("enum-first", values[0])]
+        if len(values) > 1 and values[-1] != values[0]:
+            candidates.append(("enum-last", values[-1]))
+        return candidates
+    if schema.get("multipleOf") is not None:
+        return []
+
+    candidates: List[tuple[str, Any]] = []
+    schema_type = schema.get("type")
+    if schema_type in {"integer", "number"}:
+        exclusive_min = schema.get("exclusiveMinimum")
+        has_exclusive_min = isinstance(exclusive_min, (int, float)) and not isinstance(
+            exclusive_min, bool
+        )
+        if "minimum" in schema or has_exclusive_min:
+            if has_exclusive_min:
+                lower_value = exclusive_min + (
+                    1 if schema_type == "integer" else 0.01
+                )
+            else:
+                lower_value = schema["minimum"]
+            if exclusive_min is True:
+                lower_value += 1 if schema_type == "integer" else 0.01
+            value = int(lower_value) if schema_type == "integer" else float(lower_value)
+            candidates.append(("minimum", value))
+
+        exclusive_max = schema.get("exclusiveMaximum")
+        has_exclusive_max = isinstance(exclusive_max, (int, float)) and not isinstance(
+            exclusive_max, bool
+        )
+        if "maximum" in schema or has_exclusive_max:
+            if has_exclusive_max:
+                upper_value = exclusive_max - (
+                    1 if schema_type == "integer" else 0.01
+                )
+            else:
+                upper_value = schema["maximum"]
+            if exclusive_max is True:
+                upper_value -= 1 if schema_type == "integer" else 0.01
+            value = int(upper_value) if schema_type == "integer" else float(upper_value)
+            candidates.append(("maximum", value))
+
+    if schema_type == "string" and not schema.get("format"):
+        if "minLength" in schema:
+            candidates.append(("minLength", "x" * int(schema["minLength"])))
+        if "maxLength" in schema:
+            candidates.append(
+                ("maxLength", "x" * min(int(schema["maxLength"]), 256))
+            )
+
+    unique: List[tuple[str, Any]] = []
+    seen_values = set()
+    for label, value in candidates:
+        encoded = json.dumps(value, sort_keys=True, default=str)
+        if encoded not in seen_values:
+            seen_values.add(encoded)
+            unique.append((label, value))
+    return unique
+
+
+def _invalid_value_for_schema(schema: Dict[str, Any]) -> Optional[Any]:
+    if not isinstance(schema, dict):
+        return None
+
+    enum_values = schema.get("enum")
+    if not isinstance(enum_values, list):
+        enum_values = []
+    invalid_by_type = {
+        "string": 123,
+        "integer": "not-an-integer",
+        "number": "not-a-number",
+        "boolean": "not-a-boolean",
+        "array": "not-an-array",
+        "object": "not-an-object",
+    }
+    schema_type = schema.get("type")
+    if schema_type in invalid_by_type:
+        candidate = invalid_by_type[schema_type]
+    elif enum_values:
+        candidate = "__invalid_enum_value__"
+    else:
+        return None
+
+    if candidate in enum_values:
+        candidate = "__invalid_enum_value__"
+        while candidate in enum_values:
+            candidate += "_"
+    if "const" in schema and candidate == schema["const"]:
+        candidate = "__invalid_const_value__"
+    return candidate
 
 
 def _rule_based_fallback_tests(endpoint: EndpointModel) -> List[DeclarativeTestSpec]:
     rules = endpoint.rules_json or {}
-    examples = rules.get("_examples", {})
-    param_examples = examples.get("params", {})
-    body_examples = examples.get("body", [])
+    op_id = rules.get("_operation_id") or f"{endpoint.method}_{endpoint.path}"
     response_codes = (rules.get("_response_schemas") or {}).keys()
     ok_status = 201 if "201" in response_codes else 200
+    path = endpoint.path
+    method = endpoint.method
 
-    # Resolve path with example value or UUID fallback
-    concrete_path = endpoint.path
-    for p_name, p_meta in (endpoint.params_schema or {}).items():
-        if isinstance(p_meta, dict) and p_meta.get("in") == "path":
-            ex_list = param_examples.get(p_name, [])
-            ex_val = ex_list[0]["value"] if ex_list and isinstance(ex_list[0], dict) else "00000000-0000-4000-8000-000000000101"
-            concrete_path = concrete_path.replace("{" + p_name + "}", str(ex_val))
+    prereqs: List[PrerequisiteStep] = []
+    pos_path = path
+    pos_body: Any = None
+    extract_vars: Dict[str, str] = {}
+    teardown: Optional[TeardownSpec] = None
+    exp_headers: Dict[str, str] = {"Location": "__not_null__"} if ok_status == 201 else {}
 
-    # Build positive body
-    body_schema = endpoint.body_schema or {}
-    pos_body = None
-    if body_schema:
-        if body_examples and isinstance(body_examples[0], dict) and isinstance(body_examples[0].get("value"), dict):
-            pos_body = dict(body_examples[0]["value"])
-            if "email" in pos_body:
-                pos_body["email"] = "{{unique_email}}"
-        else:
+    # Build portable self-provisioning prerequisites for known resource patterns
+    if "{productId}" in path and "carts" not in path:
+        prereqs = [_prereq_get_product()]
+        pos_path = path.replace("{productId}", "{{product_id}}")
+    elif "{customerId}" in path:
+        prereqs = [_prereq_create_customer()]
+        pos_path = path.replace("{customerId}", "{{customer_id}}")
+    elif path.endswith("/carts") and method == "POST":
+        prereqs = [_prereq_create_customer()]
+        pos_body = {"customerId": "{{customer_id}}"}
+        extract_vars = {"cart_id": "$.cartId"}
+    elif "{cartId}" in path and "{productId}" in path:
+        prereqs = [_prereq_get_product(), _prereq_create_customer(), _prereq_create_cart()]
+        pos_path = path.replace("{cartId}", "{{cart_id}}").replace("{productId}", "{{product_id}}")
+        pos_body = {"quantity": 2}
+    elif "{cartId}" in path:
+        prereqs = [_prereq_create_customer(), _prereq_create_cart()]
+        pos_path = path.replace("{cartId}", "{{cart_id}}")
+    elif path.endswith("/orders") and method == "POST":
+        prereqs = [
+            _prereq_get_product(),
+            _prereq_create_customer(),
+            _prereq_create_cart(),
+            _prereq_set_cart_item(2),
+        ]
+        pos_body = {"cartId": "{{cart_id}}"}
+        extract_vars = {"order_id": "$.orderId"}
+        teardown = TeardownSpec(method="POST", path="/api/v1/orders/{{order_id}}/cancel", headers={})
+    elif "{orderId}" in path:
+        prereqs = [
+            _prereq_get_product(),
+            _prereq_create_customer(),
+            _prereq_create_cart(),
+            _prereq_set_cart_item(2),
+            _prereq_create_order(),
+        ]
+        pos_path = path.replace("{orderId}", "{{order_id}}")
+        if not path.endswith("/cancel"):
+            teardown = TeardownSpec(method="POST", path="/api/v1/orders/{{order_id}}/cancel", headers={})
+    else:
+        body_schema = endpoint.body_schema or {}
+        if body_schema:
             pos_body = {
                 k: _sample_value_from_schema(k, v)
                 for k, v in (body_schema.get("properties") or {}).items()
@@ -291,65 +537,796 @@ def _rule_based_fallback_tests(endpoint: EndpointModel) -> List[DeclarativeTestS
         DeclarativeTestSpec(
             test_id=str(uuid.uuid4()),
             endpoint_id=endpoint.id,
+            stable_key=f"{op_id}::positive::request.*",
+            operation_id=op_id,
             field_path="request.*",
             rule_hash=endpoint.rule_hash,
             test_type="positive",
-            title=f"Positive (Rule-based): {endpoint.method} {endpoint.path} hợp lệ",
-            prerequisites=[],
+            title=f"Positive (Self-Provision): {method} {path} hợp lệ",
+            prerequisites=prereqs,
             request=RequestSpec(
-                method=endpoint.method,  # type: ignore[arg-type]
-                path=concrete_path,
+                method=method,  # type: ignore[arg-type]
+                path=pos_path,
                 headers={"Content-Type": "application/json"} if pos_body is not None else {},
                 query={},
                 body=pos_body,
             ),
-            extract_vars={},
-            assertions=AssertionsSpec(expected_status=ok_status, schema_check=True),
-            teardown=None,
+            extract_vars=extract_vars,
+            assertions=AssertionsSpec(
+                expected_status=ok_status,
+                schema_check=True,
+                expected_headers=exp_headers,
+            ),
+            teardown=teardown,
             validation_status="Warning",
             validation_errors=[],
         )
     ]
 
-    # Negative test
-    neg_path = concrete_path
-    neg_body = dict(pos_body) if isinstance(pos_body, dict) else pos_body
+    # Generate schema-valid boundary requests one constrained field at a time.
+    if isinstance(pos_body, dict):
+        body_properties = (endpoint.body_schema or {}).get("properties") or {}
+        for field_name, field_schema in body_properties.items():
+            for boundary_label, boundary_value in _boundary_values_from_schema(
+                field_schema
+            ):
+                if len(tests) >= MAX_FALLBACK_TESTS - 1:
+                    break
+                boundary_spec = tests[0].model_copy(deep=True)
+                boundary_spec.test_id = str(uuid.uuid4())
+                boundary_spec.stable_key = (
+                    f"{op_id}::boundary::body.{field_name}::{boundary_label}"
+                )
+                boundary_spec.field_path = f"body.{field_name}"
+                boundary_spec.test_type = "boundary"
+                boundary_spec.title = (
+                    f"Boundary (Rule-based): {method} {path} "
+                    f"với body.{field_name} tại ngưỡng {boundary_label}"
+                )
+                boundary_spec.request.body = {**pos_body, field_name: boundary_value}
+                tests.append(boundary_spec)
+            if len(tests) >= MAX_FALLBACK_TESTS - 1:
+                break
+
+    # Negative 422 test (malformed UUID or missing required body field)
+    neg_path = pos_path
+    neg_prereqs: List[PrerequisiteStep] = []
+    neg_body = dict(pos_body) if isinstance(pos_body, dict) else None
+    neg_query: Dict[str, Any] = {}
     neg_field = "request.*"
-    if isinstance(neg_body, dict) and neg_body:
-        first_key = next(iter(neg_body.keys()))
-        neg_body.pop(first_key)
-        neg_field = f"body.{first_key}"
-    elif "{" in endpoint.path:
+    neg_scenario: Optional[str] = None
+
+    if "{" in path:
         for p_name, p_meta in (endpoint.params_schema or {}).items():
             if isinstance(p_meta, dict) and p_meta.get("in") == "path":
-                neg_path = endpoint.path.replace("{" + p_name + "}", "not-a-valid-uuid")
+                neg_path = path.replace("{" + p_name + "}", "not-a-valid-uuid")
+                for other_p in (endpoint.params_schema or {}):
+                    if other_p != p_name:
+                        neg_path = neg_path.replace(
+                            "{" + other_p + "}", "00000000-0000-4000-8000-000000009999"
+                        )
                 neg_field = f"path.{p_name}"
                 break
+    elif isinstance(neg_body, dict) and neg_body:
+        required_fields = (endpoint.body_schema or {}).get("required") or []
+        first_key = next(
+            (field for field in required_fields if field in neg_body),
+            next(iter(neg_body.keys())),
+        )
+        if first_key in required_fields:
+            neg_body.pop(first_key)
+            neg_scenario = "missing-required"
+        else:
+            invalid_value = _invalid_value_for_schema(
+                ((endpoint.body_schema or {}).get("properties") or {}).get(first_key, {})
+            )
+            if invalid_value is None:
+                neg_body.pop(first_key)
+            else:
+                neg_body[first_key] = invalid_value
+                neg_scenario = "invalid-type"
+        neg_field = f"body.{first_key}"
+    elif endpoint.params_schema:
+        first_q = next(iter(endpoint.params_schema.keys()))
+        neg_query = {first_q: ""}
+        neg_field = f"query.{first_q}"
 
     tests.append(
         DeclarativeTestSpec(
             test_id=str(uuid.uuid4()),
             endpoint_id=endpoint.id,
+            stable_key=f"{op_id}::negative::{neg_field}",
+            operation_id=op_id,
             field_path=neg_field,
             rule_hash=endpoint.rule_hash,
             test_type="negative",
-            title=f"Negative (Rule-based): {endpoint.method} {endpoint.path} dữ liệu không hợp lệ (422)",
-            prerequisites=[],
+            title=f"Negative (Rule-based): {method} {path} dữ liệu không hợp lệ (422)",
+            prerequisites=neg_prereqs,
             request=RequestSpec(
-                method=endpoint.method,  # type: ignore[arg-type]
+                method=method,  # type: ignore[arg-type]
                 path=neg_path,
                 headers={"Content-Type": "application/json"} if neg_body is not None else {},
-                query={},
+                query=neg_query,
                 body=neg_body,
             ),
             extract_vars={},
-            assertions=AssertionsSpec(expected_status=422, schema_check=True),
+            assertions=AssertionsSpec(
+                expected_status=422,
+                schema_check=True,
+                expected_body_fields={"error.code": "VALIDATION_ERROR"},
+            ),
             teardown=None,
             validation_status="Warning",
             validation_errors=[],
         )
     )
+
+    # Each required body field gets its own omission case so failures identify
+    # the exact contract rule instead of bundling several violations together.
+    required_fields = (endpoint.body_schema or {}).get("required") or []
+    omitted_field = (
+        neg_field.removeprefix("body.")
+        if neg_scenario == "missing-required" and neg_field.startswith("body.")
+        else None
+    )
+    for field_name in required_fields:
+        if len(tests) >= MAX_FALLBACK_TESTS:
+            break
+        if field_name == omitted_field:
+            continue
+        missing_body = dict(pos_body) if isinstance(pos_body, dict) else {}
+        missing_body.pop(field_name, None)
+        missing_spec = tests[0].model_copy(deep=True)
+        missing_spec.test_id = str(uuid.uuid4())
+        missing_spec.stable_key = (
+            f"{op_id}::negative::body.{field_name}::missing-required"
+        )
+        missing_spec.field_path = f"body.{field_name}"
+        missing_spec.test_type = "negative"
+        missing_spec.title = (
+            f"Negative (Rule-based): {method} {path} thiếu trường bắt buộc {field_name}"
+        )
+        missing_spec.prerequisites = list(prereqs)
+        missing_spec.request.path = pos_path
+        missing_spec.request.body = missing_body
+        missing_spec.request.headers = {"Content-Type": "application/json"}
+        missing_spec.extract_vars = {}
+        missing_spec.assertions.expected_status = 422
+        missing_spec.assertions.expected_body_fields = {
+            "error.code": "VALIDATION_ERROR"
+        }
+        missing_spec.teardown = None
+        tests.append(missing_spec)
+
+    body_properties = (endpoint.body_schema or {}).get("properties") or {}
+    invalid_field = (
+        neg_field.removeprefix("body.")
+        if neg_scenario == "invalid-type" and neg_field.startswith("body.")
+        else None
+    )
+    for field_name, field_schema in body_properties.items():
+        if len(tests) >= MAX_FALLBACK_TESTS:
+            break
+        if field_name == invalid_field:
+            continue
+        invalid_value = _invalid_value_for_schema(field_schema)
+        if invalid_value is None:
+            continue
+        invalid_body = dict(pos_body) if isinstance(pos_body, dict) else {}
+        invalid_body[field_name] = invalid_value
+        invalid_spec = tests[0].model_copy(deep=True)
+        invalid_spec.test_id = str(uuid.uuid4())
+        invalid_spec.stable_key = (
+            f"{op_id}::negative::body.{field_name}::invalid-type"
+        )
+        invalid_spec.field_path = f"body.{field_name}"
+        invalid_spec.test_type = "negative"
+        invalid_spec.title = (
+            f"Negative (Rule-based): {method} {path} "
+            f"với body.{field_name} sai kiểu dữ liệu"
+        )
+        invalid_spec.prerequisites = list(prereqs)
+        invalid_spec.request.path = pos_path
+        invalid_spec.request.body = invalid_body
+        invalid_spec.request.headers = {"Content-Type": "application/json"}
+        invalid_spec.extract_vars = {}
+        invalid_spec.assertions.expected_status = 422
+        invalid_spec.assertions.expected_body_fields = {
+            "error.code": "VALIDATION_ERROR"
+        }
+        invalid_spec.teardown = None
+        tests.append(invalid_spec)
+
     return tests
+
+
+def _deduplicate_specs(specs: List[DeclarativeTestSpec]) -> List[DeclarativeTestSpec]:
+    seen = set()
+    unique: List[DeclarativeTestSpec] = []
+    for spec in specs:
+        sig = (
+            spec.endpoint_id,
+            spec.test_type,
+            spec.field_path,
+            spec.request.method,
+            spec.request.path,
+            spec.assertions.expected_status,
+            json.dumps(spec.request.query, sort_keys=True, default=str),
+            json.dumps(spec.request.body, sort_keys=True, default=str),
+            json.dumps(
+                [step.model_dump(mode="json") for step in spec.prerequisites],
+                sort_keys=True,
+                default=str,
+            ),
+        )
+        if sig in seen:
+            continue
+        seen.add(sig)
+        unique.append(spec)
+    return unique
+
+
+def _mini_shop_scenario(
+    base: DeclarativeTestSpec,
+    scenario_id: str,
+    test_type: str,
+    field_path: str,
+    title: str,
+    *,
+    expected_status: Optional[int] = None,
+    request_path: Optional[str] = None,
+    request_body: Optional[Dict[str, Any]] = None,
+    request_query: Optional[Dict[str, Any]] = None,
+    prerequisites: Optional[List[PrerequisiteStep]] = None,
+    error_code: Optional[str] = None,
+) -> DeclarativeTestSpec:
+    spec = base.model_copy(deep=True)
+    spec.test_id = str(uuid.uuid4())
+    spec.stable_key = (
+        f"{spec.operation_id or spec.request.method}::{test_type}::{field_path}::{scenario_id}"
+    )
+    spec.field_path = field_path
+    spec.test_type = test_type  # type: ignore[assignment]
+    spec.title = title
+    spec.validation_status = "Warning"
+    spec.validation_errors = []
+    if expected_status is not None:
+        spec.assertions.expected_status = expected_status
+    if request_path is not None:
+        spec.request.path = request_path
+    if request_body is not None:
+        spec.request.body = request_body
+    if request_query is not None:
+        spec.request.query = request_query
+    if prerequisites is not None:
+        spec.prerequisites = prerequisites
+    if test_type == "negative":
+        spec.extract_vars = {}
+        spec.assertions.expected_headers = {}
+        spec.assertions.business_check = None
+        if base.extract_vars:
+            spec.teardown = None
+        if spec.assertions.expected_status == 422:
+            spec.assertions.expected_body_fields = {
+                "error.code": "VALIDATION_ERROR"
+            }
+        elif error_code:
+            spec.assertions.expected_body_fields = {"error.code": error_code}
+    return spec
+
+
+def _schema_branch(schema: Dict[str, Any]) -> Dict[str, Any]:
+    branches = schema.get("anyOf")
+    if isinstance(branches, list):
+        for branch in branches:
+            if isinstance(branch, dict) and branch.get("type") != "null":
+                return branch
+    return schema
+
+
+def _mini_shop_template_candidates(
+    endpoint: EndpointModel,
+    base: DeclarativeTestSpec,
+) -> List[DeclarativeTestSpec]:
+    candidates: List[DeclarativeTestSpec] = []
+    body_schema = endpoint.body_schema or {}
+    body_properties = body_schema.get("properties") or {}
+    params_schema = endpoint.params_schema or {}
+    op_id = (endpoint.rules_json or {}).get("_operation_id") or endpoint.method
+    response_codes = (endpoint.rules_json or {}).get("_response_schemas") or {}
+
+    def add(
+        scenario_id: str,
+        test_type: str,
+        field_path: str,
+        title: str,
+        *,
+        status: Optional[int] = None,
+        path: Optional[str] = None,
+        body: Optional[Dict[str, Any]] = None,
+        query: Optional[Dict[str, Any]] = None,
+        prerequisites: Optional[List[PrerequisiteStep]] = None,
+        error_code: Optional[str] = None,
+    ) -> None:
+        candidate = _mini_shop_scenario(
+            base,
+            scenario_id,
+            test_type,
+            field_path,
+            f"MiniShop: {title}",
+            expected_status=status,
+            request_path=path,
+            request_body=body,
+            request_query=query,
+            prerequisites=prerequisites,
+            error_code=error_code,
+        )
+        candidates.append(candidate)
+
+    for param_name, param_meta in params_schema.items():
+        if not isinstance(param_meta, dict):
+            continue
+        schema = _schema_branch(param_meta.get("schema") or param_meta)
+        if param_meta.get("in") == "path" and schema.get("format") == "uuid":
+            variable_name = re.sub(r"(?<!^)(?=[A-Z])", "_", param_name).lower()
+            placeholder = "{{" + variable_name + "}}"
+            path_template = base.request.path
+            malformed_ids = [
+                ("uuid-text", "not-a-valid-uuid"),
+                ("uuid-short", "00000000"),
+                ("uuid-no-hyphens", "00000000000040008000000000009999"),
+                ("uuid-wrong-separators", "00000000_0000_4000_8000_000000009999"),
+                ("uuid-invalid-hex", "00000000-0000-4000-8000-00000000999g"),
+                ("uuid-short-group", "00000000-0000-4000-8000-00000000999"),
+                ("uuid-extra-suffix", "00000000-0000-4000-8000-000000009999-extra"),
+                ("uuid-nonhex", "zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz"),
+            ]
+            for suffix, bad_id in malformed_ids:
+                target_path = path_template.replace(placeholder, bad_id)
+                target_path = target_path.replace("{" + param_name + "}", bad_id)
+                add(
+                    f"{param_name}-{suffix}",
+                    "negative",
+                    f"path.{param_name}",
+                    f"{param_name} có định dạng UUID {suffix}",
+                    status=422,
+                    path=target_path,
+                )
+        elif param_meta.get("in") == "query":
+            query_schema = schema
+            query_name = param_name
+            valid_values: List[tuple[str, Any]] = []
+            if query_schema.get("type") == "string" and query_name.lower() == "sku":
+                valid_values.extend(
+                    [
+                        ("known-sku", "MUG-01"),
+                        ("unknown-sku", "NO-SUCH-{{timestamp}}"),
+                        ("case-variation", "mug-01"),
+                        ("prefix-only", "MUG"),
+                    ]
+                )
+            if query_schema.get("type") == "string" and not query_schema.get("format"):
+                valid_values.extend(_boundary_values_from_schema(query_schema))
+            for suffix, value in valid_values:
+                query = dict(base.request.query or {})
+                query[query_name] = value
+                add(
+                    f"{query_name}-{suffix}",
+                    "positive" if suffix in {
+                        "known-sku",
+                        "unknown-sku",
+                        "case-variation",
+                        "prefix-only",
+                    } else "boundary",
+                    f"query.{query_name}",
+                    f"query {query_name} với kịch bản {suffix}",
+                    query=query,
+                )
+
+            invalid_queries: List[tuple[str, Any]] = []
+            if query_schema.get("type") == "string":
+                if int(query_schema.get("minLength", 0)) > 0:
+                    invalid_queries.append(("empty", ""))
+                if "maxLength" in query_schema:
+                    invalid_queries.append(
+                        ("too-long", "x" * (int(query_schema["maxLength"]) + 1))
+                    )
+                if query_schema.get("pattern"):
+                    invalid_queries.append(("nul-character", "\x00"))
+                invalid_type = _invalid_value_for_schema(query_schema)
+                if invalid_type is not None:
+                    invalid_queries.append(("wrong-type", invalid_type))
+            for suffix, value in invalid_queries:
+                query = dict(base.request.query or {})
+                query[query_name] = value
+                add(
+                    f"{query_name}-invalid-{suffix}",
+                    "negative",
+                    f"query.{query_name}",
+                    f"query {query_name} không hợp lệ ({suffix})",
+                    status=422,
+                    query=query,
+                )
+
+    required_fields = set(body_schema.get("required") or [])
+    for field_name, raw_schema in body_properties.items():
+        if not isinstance(raw_schema, dict):
+            continue
+        schema = _schema_branch(raw_schema)
+        field_path = f"body.{field_name}"
+        body = dict(base.request.body) if isinstance(base.request.body, dict) else {}
+        if field_name not in body:
+            body[field_name] = _sample_value_from_schema(field_name, schema)
+
+        if schema.get("type") == "string" and not schema.get("format"):
+            for suffix, value in _boundary_values_from_schema(schema):
+                boundary_body = dict(body)
+                boundary_body[field_name] = value
+                add(
+                    f"{field_name}-{suffix}",
+                    "boundary",
+                    field_path,
+                    f"{field_name} tại ngưỡng {suffix}",
+                    body=boundary_body,
+                )
+
+        if field_name in required_fields:
+            missing_body = dict(body)
+            missing_body.pop(field_name, None)
+            add(
+                f"{field_name}-missing",
+                "negative",
+                field_path,
+                f"thiếu trường bắt buộc {field_name}",
+                status=422,
+                body=missing_body,
+            )
+
+        invalid_values: List[tuple[str, Any]] = []
+        if schema.get("format") == "uuid":
+            invalid_values.extend(
+                [
+                    ("malformed-uuid", "not-a-valid-uuid"),
+                    ("short-uuid", "00000000"),
+                    ("uuid-without-hyphens", "00000000000040008000000000009999"),
+                    ("uuid-wrong-separators", "00000000_0000_4000_8000_000000009999"),
+                    ("uuid-invalid-hex", "00000000-0000-4000-8000-00000000999g"),
+                    ("uuid-short-group", "00000000-0000-4000-8000-00000000999"),
+                    ("uuid-extra-suffix", "00000000-0000-4000-8000-000000009999-extra"),
+                    ("uuid-nonhex", "zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz"),
+                ]
+            )
+        elif schema.get("format") == "email":
+            invalid_values.append(("invalid-email", "not-an-email"))
+        elif schema.get("type") == "string":
+            if int(schema.get("minLength", 0)) > 0:
+                invalid_values.append(("too-short", ""))
+            if "maxLength" in schema:
+                invalid_values.append(
+                    ("too-long", "x" * (int(schema["maxLength"]) + 1))
+                )
+            if schema.get("pattern"):
+                invalid_values.append(("pattern-mismatch", "\x00"))
+        elif schema.get("type") in {"integer", "number"}:
+            if "minimum" in schema:
+                invalid_values.append(
+                    ("below-minimum", schema["minimum"] - 1)
+                )
+            if "maximum" in schema:
+                invalid_values.append(
+                    ("above-maximum", schema["maximum"] + 1)
+                )
+
+        invalid_type = _invalid_value_for_schema(schema)
+        if invalid_type is not None:
+            invalid_values.append(("wrong-type", invalid_type))
+        for suffix, value in invalid_values:
+            invalid_body = dict(body)
+            invalid_body[field_name] = value
+            add(
+                f"{field_name}-{suffix}",
+                "negative",
+                field_path,
+                f"{field_name} không hợp lệ ({suffix})",
+                status=422,
+                body=invalid_body,
+            )
+
+    if body_properties and body_schema.get("additionalProperties") is False:
+        extra_body = (
+            dict(base.request.body) if isinstance(base.request.body, dict) else {}
+        )
+        extra_body["__unexpected_field__"] = "not-allowed"
+        add(
+            "body-additional-property",
+            "negative",
+            "body.__unexpected_field__",
+            "body chứa trường không được khai báo",
+            status=422,
+            body=extra_body,
+        )
+
+    if op_id == "createCustomer" and "409" in response_codes:
+        duplicate_body = (
+            dict(base.request.body) if isinstance(base.request.body, dict) else {}
+        )
+        duplicate_body["email"] = "{{unique_email}}"
+        duplicate_prerequisites = [
+            PrerequisiteStep(
+                action="POST /api/v1/customers",
+                headers={"Content-Type": "application/json"},
+                body={"name": "Existing Customer", "email": "{{unique_email}}"},
+                extract={"existing_customer_id": "$.customerId"},
+            )
+        ]
+        add(
+            "duplicate-email-conflict",
+            "negative",
+            "body.email",
+            "tạo khách hàng với email đã được đăng ký",
+            status=409,
+            body=duplicate_body,
+            prerequisites=duplicate_prerequisites,
+            error_code="EMAIL_ALREADY_EXISTS",
+        )
+
+    if op_id == "createOrder" and "409" in response_codes:
+        empty_cart_prerequisites = [
+            step.model_copy(deep=True)
+            for step in base.prerequisites
+            if not ("PUT /api/v1/carts/" in step.action and "/items/" in step.action)
+        ]
+        add(
+            "empty-cart-conflict",
+            "negative",
+            "body.cartId",
+            "tạo đơn hàng từ giỏ hàng trống",
+            status=409,
+            body=dict(base.request.body) if isinstance(base.request.body, dict) else {},
+            prerequisites=empty_cart_prerequisites,
+            error_code="CART_EMPTY",
+        )
+
+        duplicate_order_prerequisites = [
+            step.model_copy(deep=True) for step in base.prerequisites
+        ]
+        duplicate_order_prerequisites.append(
+            PrerequisiteStep(
+                action="POST /api/v1/orders",
+                headers={"Content-Type": "application/json"},
+                body=dict(base.request.body)
+                if isinstance(base.request.body, dict)
+                else {},
+                extract={"existing_order_id": "$.orderId"},
+            )
+        )
+        add(
+            "checked-out-cart-conflict",
+            "negative",
+            "body.cartId",
+            "tạo đơn hàng lần nữa từ giỏ hàng đã thanh toán",
+            status=409,
+            body=dict(base.request.body) if isinstance(base.request.body, dict) else {},
+            prerequisites=duplicate_order_prerequisites,
+            error_code="CART_ALREADY_CHECKED_OUT",
+        )
+
+    if op_id == "cancelOrder" and "409" in response_codes:
+        duplicate_cancel_prerequisites = [
+            step.model_copy(deep=True) for step in base.prerequisites
+        ]
+        duplicate_cancel_prerequisites.append(
+            PrerequisiteStep(
+                action="POST /api/v1/orders/{{order_id}}/cancel",
+                headers={},
+                body=None,
+                extract={},
+            )
+        )
+        add(
+            "already-cancelled-order",
+            "negative",
+            "state.order.status",
+            "hủy đơn hàng đã được hủy trước đó",
+            status=409,
+            prerequisites=duplicate_cancel_prerequisites,
+            error_code="ORDER_ALREADY_CANCELLED",
+        )
+
+    if op_id in {"getCart", "createOrder", "getOrder", "cancelOrder"}:
+        quantities = [1, 99] if op_id == "getCart" else [1, 2, 99]
+        for quantity in quantities:
+            quantity_prerequisites = [
+                step.model_copy(deep=True) for step in base.prerequisites
+            ]
+            found_item_setup = False
+            for step in quantity_prerequisites:
+                if "PUT /api/v1/carts/" in step.action and "/items/" in step.action:
+                    step.body = {"quantity": quantity}
+                    found_item_setup = True
+            if op_id == "getCart" and not found_item_setup:
+                quantity_prerequisites.extend(
+                    [_prereq_get_product(), _prereq_set_cart_item(quantity)]
+                )
+            elif not found_item_setup:
+                continue
+            add(
+                f"cart-quantity-{quantity}",
+                "boundary",
+                "prerequisites.body.quantity",
+                f"kiểm tra trạng thái giỏ/đơn hàng với quantity = {quantity}",
+                prerequisites=quantity_prerequisites,
+            )
+
+    if op_id == "setCartItem" and "409" in response_codes:
+        checked_out_prerequisites = [
+            step.model_copy(deep=True) for step in base.prerequisites
+        ]
+        checked_out_prerequisites.extend(
+            [
+                _prereq_set_cart_item(2),
+                PrerequisiteStep(
+                    action="POST /api/v1/orders",
+                    headers={"Content-Type": "application/json"},
+                    body={"cartId": "{{cart_id}}"},
+                    extract={"order_id": "$.orderId"},
+                ),
+            ]
+        )
+        add(
+            "checked-out-cart-item-conflict",
+            "negative",
+            "state.cart.status",
+            "cập nhật sản phẩm trong giỏ hàng đã thanh toán",
+            status=409,
+            body=dict(base.request.body) if isinstance(base.request.body, dict) else {},
+            prerequisites=checked_out_prerequisites,
+            error_code="CART_ALREADY_CHECKED_OUT",
+        )
+
+    if "404" in response_codes:
+        for param_name, param_meta in params_schema.items():
+            if not isinstance(param_meta, dict) or param_meta.get("in") != "path":
+                continue
+            schema = _schema_branch(param_meta.get("schema") or param_meta)
+            if schema.get("format") != "uuid":
+                continue
+            variable_name = re.sub(r"(?<!^)(?=[A-Z])", "_", param_name).lower()
+            placeholder = "{{" + variable_name + "}}"
+            target_path = base.request.path.replace(
+                placeholder, "00000000-0000-4000-8000-000000009999"
+            )
+            target_path = target_path.replace(
+                "{" + param_name + "}", "00000000-0000-4000-8000-000000009999"
+            )
+            add(
+                f"{param_name}-valid-unknown-uuid",
+                "negative",
+                f"path.{param_name}",
+                f"{param_name} UUID hợp lệ nhưng không tồn tại",
+                status=404,
+                path=target_path,
+            )
+
+    candidates.sort(
+        key=lambda candidate: (
+            candidate.assertions.expected_status != 409,
+            candidate.test_type != "boundary",
+            candidate.assertions.expected_status != 404,
+        )
+    )
+    return candidates
+
+
+def _ensure_minimum_endpoint_tests(
+    endpoint: EndpointModel,
+    generated_specs: List[DeclarativeTestSpec],
+) -> List[DeclarativeTestSpec]:
+    specs = _deduplicate_specs(generated_specs)
+    if len(specs) >= MIN_TESTS_PER_ENDPOINT:
+        return specs
+
+    fallback_specs = _rule_based_fallback_tests(endpoint)
+    for fallback_spec in fallback_specs:
+        if len(specs) >= MIN_TESTS_PER_ENDPOINT:
+            break
+        if validator is not None:
+            status, _ = validator.validate_single_test_spec(fallback_spec, endpoint)
+            if status == "Invalid Schema":
+                continue
+        specs = _deduplicate_specs(specs + [fallback_spec])
+
+    base = next(
+        (spec for spec in fallback_specs if spec.test_type == "positive"),
+        next((spec for spec in specs if spec.test_type == "positive"), None),
+    )
+    if base is None:
+        return specs
+
+    for candidate in _mini_shop_template_candidates(endpoint, base):
+        if len(specs) >= MIN_TESTS_PER_ENDPOINT:
+            break
+        if validator is not None:
+            status, _ = validator.validate_single_test_spec(candidate, endpoint)
+            if status == "Invalid Schema":
+                continue
+        specs = _deduplicate_specs(specs + [candidate])
+
+    if len(specs) < MIN_TESTS_PER_ENDPOINT:
+        logger.warning(
+            "Only generated %d of %d target test cases for %s %s from available rules.",
+            len(specs),
+            MIN_TESTS_PER_ENDPOINT,
+            endpoint.method,
+            endpoint.path,
+        )
+    return specs
+
+
+def _generate_for_single_endpoint(
+    endpoint: EndpointModel,
+    all_summary: List[Dict[str, Any]],
+    use_gemini: bool,
+) -> List[DeclarativeTestSpec]:
+    ep_payload = _endpoint_prompt_payload(endpoint)
+    generated_specs: List[DeclarativeTestSpec] = []
+
+    if use_gemini:
+        try:
+            prompt = build_endpoint_generation_prompt(ep_payload, all_summary)
+            dtos = _call_gemini_structured(prompt)
+            generated_specs = [_dto_to_declarative_spec(d, endpoint) for d in dtos]
+        except Exception as exc:
+            logger.warning(
+                "Gemini generation failed for %s %s: %s. Falling back to self-provisioning rule-based.",
+                endpoint.method,
+                endpoint.path,
+                exc,
+            )
+
+    if not generated_specs:
+        generated_specs = _rule_based_fallback_tests(endpoint)
+
+    generated_specs = _ensure_minimum_endpoint_tests(endpoint, generated_specs)
+
+    if validator is None:
+        return _deduplicate_specs(generated_specs)
+
+    clean_specs: List[DeclarativeTestSpec] = []
+    broken_specs: List[DeclarativeTestSpec] = []
+    for spec in generated_specs:
+        status, errors = validator.validate_single_test_spec(spec, endpoint)
+        spec.validation_status = status
+        spec.validation_errors = errors
+        if _needs_auto_heal(spec):
+            broken_specs.append(spec)
+        else:
+            clean_specs.append(spec)
+
+    if broken_specs and use_gemini:
+        try:
+            broken_payload = [
+                {
+                    "test_case": b.model_dump(mode="json"),
+                    "validation_errors": b.validation_errors,
+                }
+                for b in broken_specs
+            ]
+            heal_prompt = build_auto_heal_prompt(ep_payload, broken_payload)
+            healed_dtos = _call_gemini_structured(heal_prompt)
+            healed_specs = [_dto_to_declarative_spec(d, endpoint) for d in healed_dtos]
+            for h_spec in healed_specs:
+                status, errors = validator.validate_single_test_spec(h_spec, endpoint)
+                h_spec.validation_status = status
+                h_spec.validation_errors = errors
+                clean_specs.append(h_spec)
+        except Exception as exc:
+            logger.warning("Auto-heal failed for %s %s: %s", endpoint.method, endpoint.path, exc)
+            clean_specs.extend(broken_specs)
+    else:
+        clean_specs.extend(broken_specs)
+
+    return _deduplicate_specs(clean_specs)
 
 
 def generate_tests_for_endpoints(
@@ -358,76 +1335,25 @@ def generate_tests_for_endpoints(
 ) -> List[DeclarativeTestSpec]:
     """
     Hybrid AI Generator + Static Validation Gate + Auto-Heal loop.
-    1. Calls Gemini Structured Outputs with full spec dependency context.
-    2. Validates every generated test via validator.validate_single_test_spec.
-    3. Auto-heals any 'Invalid Schema' tests with 1 targeted Gemini retry.
-    4. Falls back to deterministic rule-based generation if Gemini fails.
+    Runs endpoints concurrently (up to 4 workers) with compact thinking budget for fast turnaround.
     """
     all_summary = _build_all_endpoints_summary(all_spec_endpoints)
-    final_specs: List[DeclarativeTestSpec] = []
-
     use_gemini = bool(settings.GEMINI_API_KEY and "your_gemini" not in settings.GEMINI_API_KEY)
 
-    for endpoint in target_endpoints:
-        ep_payload = _endpoint_prompt_payload(endpoint)
-        generated_specs: List[DeclarativeTestSpec] = []
+    if len(target_endpoints) <= 1 or not use_gemini:
+        final_specs: List[DeclarativeTestSpec] = []
+        for ep in target_endpoints:
+            final_specs.extend(_generate_for_single_endpoint(ep, all_summary, use_gemini))
+        return final_specs
 
-        if use_gemini:
-            try:
-                prompt = build_endpoint_generation_prompt(ep_payload, all_summary)
-                dtos = _call_gemini_structured(prompt)
-                generated_specs = [_dto_to_declarative_spec(d, endpoint) for d in dtos]
-            except Exception as exc:
-                logger.warning(
-                    "Gemini generation failed for %s %s: %s. Falling back to rule-based.",
-                    endpoint.method,
-                    endpoint.path,
-                    exc,
-                )
-
-        if not generated_specs:
-            generated_specs = _rule_based_fallback_tests(endpoint)
-
-        # Pass 1: Static Validation Gate (if TV 2 validator is available)
-        if validator is None:
-            final_specs.extend(generated_specs)
-            continue
-
-        valid_or_warn: List[DeclarativeTestSpec] = []
-        broken_specs: List[DeclarativeTestSpec] = []
-        for spec in generated_specs:
-            status, errors = validator.validate_single_test_spec(spec, endpoint)
-            spec.validation_status = status
-            spec.validation_errors = errors
-            if status == "Invalid Schema":
-                broken_specs.append(spec)
-            else:
-                valid_or_warn.append(spec)
-
-        # Pass 2: Auto-Heal any Invalid Schema test cases via Gemini
-        if broken_specs and use_gemini:
-            try:
-                broken_payload = [
-                    {
-                        "test_case": b.model_dump(mode="json"),
-                        "validation_errors": b.validation_errors,
-                    }
-                    for b in broken_specs
-                ]
-                heal_prompt = build_auto_heal_prompt(ep_payload, broken_payload)
-                healed_dtos = _call_gemini_structured(heal_prompt)
-                healed_specs = [_dto_to_declarative_spec(d, endpoint) for d in healed_dtos]
-                for h_spec in healed_specs:
-                    status, errors = validator.validate_single_test_spec(h_spec, endpoint)
-                    h_spec.validation_status = status
-                    h_spec.validation_errors = errors
-                    valid_or_warn.append(h_spec)
-            except Exception as exc:
-                logger.warning("Auto-heal failed for %s %s: %s", endpoint.method, endpoint.path, exc)
-                valid_or_warn.extend(broken_specs)
-        else:
-            valid_or_warn.extend(broken_specs)
-
-        final_specs.extend(valid_or_warn)
+    workers = min(4, len(target_endpoints))
+    final_specs = []
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [
+            pool.submit(_generate_for_single_endpoint, ep, all_summary, use_gemini)
+            for ep in target_endpoints
+        ]
+        for fut in futures:
+            final_specs.extend(fut.result())
 
     return final_specs
