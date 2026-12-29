@@ -5,12 +5,17 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api import runs, swagger, tests
 from app.core.config import settings
 from app.db.database import init_db
+from app.services.runner import BatchClients
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
-    yield
+    app.state.batch_clients = BatchClients()
+    try:
+        yield
+    finally:
+        await app.state.batch_clients.aclose()
 
 
 app = FastAPI(

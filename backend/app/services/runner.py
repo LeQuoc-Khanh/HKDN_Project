@@ -1,4 +1,5 @@
 import itertools
+from contextlib import asynccontextmanager
 import re
 import time
 import uuid
@@ -365,21 +366,51 @@ def _error_result(
     )
 
 
+class BatchClients:
+    """Keep one idle client per app. Concurrent batches lease separate clients."""
+
+    def __init__(self):
+        self.idle: Optional[httpx.AsyncClient] = None
+
+    @asynccontextmanager
+    async def lease(self):
+        client, self.idle = self.idle, None
+        if client is None:
+            client = httpx.AsyncClient(
+                timeout=20.0, follow_redirects=True, verify=settings.TARGET_VERIFY_SSL,
+                limits=httpx.Limits(max_keepalive_connections=8, keepalive_expiry=30),
+            )
+        try:
+            yield client
+        finally:
+            client.cookies.clear()
+            if self.idle is None:
+                self.idle = client
+            else:
+                await client.aclose()
+
+    async def aclose(self):
+        if self.idle is not None:
+            await self.idle.aclose()
+            self.idle = None
+
+
 async def execute_batch(
     db: Session,
     spec_id: str,
     test_rows: List[TestCaseModel],
     target_base_url: Optional[str] = None,
+    clients: Optional[BatchClients] = None,
 ) -> RunExecuteResponse:
     base_url = (target_base_url or settings.TARGET_BACKEND_V1_URL).strip()
     run_batch_id = f"batch_{uuid.uuid4().hex[:12]}"
 
     results: List[ExecutionResult] = []
-    async with httpx.AsyncClient(
+    async with (clients.lease() if clients else httpx.AsyncClient(
         timeout=20.0,
         follow_redirects=True,
         verify=settings.TARGET_VERIFY_SSL,
-    ) as client:
+    )) as client:
         for test_row in test_rows:
             res = await execute_single_test(
                 client=client,

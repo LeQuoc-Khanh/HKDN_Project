@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.orm import Session
 
 from app.db import crud
@@ -24,7 +24,7 @@ def list_runs(db: Session = Depends(get_db)):
 
 
 @router.post("/execute", response_model=RunExecuteResponse)
-async def execute_run(payload: RunExecuteRequest, db: Session = Depends(get_db)):
+async def execute_run(payload: RunExecuteRequest, request: Request, db: Session = Depends(get_db)):
     spec = crud.get_swagger_spec(db, payload.spec_id)
     if not spec:
         raise HTTPException(status_code=404, detail="Swagger spec không tồn tại")
@@ -42,6 +42,7 @@ async def execute_run(payload: RunExecuteRequest, db: Session = Depends(get_db))
         spec_id=payload.spec_id,
         test_rows=test_rows,
         target_base_url=payload.target_base_url,
+        clients=request.app.state.batch_clients,
     )
 
 
