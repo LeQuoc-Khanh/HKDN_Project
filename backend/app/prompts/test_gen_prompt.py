@@ -41,6 +41,7 @@ Follow these strict rules:
    - Always return valid JSON strings for *_json fields (e.g. "{}", "null", "{\"quantity\": 3}").
    - For JSONPath extraction, use standard JSONPath starting with "$." (e.g. "$.customerId", "$.cartId", "$.orderId", "$.items[0].productId").
    - BẮT BUỘC viết `title` bằng tiếng Việt CÓ DẤU ĐẦY ĐỦ chuẩn UTF-8 (ví dụ: "Không tìm thấy khách hàng với UUID không tồn tại", "Tạo đơn hàng thành công từ giỏ hàng hợp lệ"). TUYỆT ĐỐI KHÔNG viết tiếng Việt không dấu (cấm viết kiểu "Khong tim thay khach hang...").
+   - BẮT BUỘC viết `title` bằng tiếng Việt CÓ DẤU ĐẦY ĐỦ chuẩn UTF-8 (ví dụ: "Không tìm thấy khách hàng với UUID không tồn tại", "Tạo đơn hàng thành công từ giỏ hàng hợp lệ"). TUYỆT ĐỐI KHÔNG viết tiếng Việt không dấu (cấm viết kiểu "Khong tim thay khach hang...").
 """
 
 
@@ -49,6 +50,7 @@ def build_endpoint_generation_prompt(
     all_endpoints_summary: List[Dict[str, Any]],
 ) -> str:
     return (
+        "Generate portable, self-provisioning declarative API test cases for the TARGET ENDPOINT below.\n\n"
         "Generate portable, self-provisioning declarative API test cases for the TARGET ENDPOINT below.\n\n"
         "=== ALL ENDPOINTS IN THIS API (for prerequisites & teardown awareness) ===\n"
         f"{json.dumps(all_endpoints_summary, ensure_ascii=False, indent=2)}\n\n"
@@ -67,6 +69,11 @@ def build_auto_heal_prompt(
     broken_tests: List[Dict[str, Any]],
 ) -> str:
     return (
+        "The Static Validation Gate found schema or undeclared-variable errors in the following generated test cases.\n"
+        "Fix ONLY what is broken so each test case passes validation with status 'Valid':\n"
+        "- If a {{var}} is reported as undeclared/unextracted, either add the missing prerequisite step with extract_json "
+        "or fix the variable name mismatch between prerequisite.extract and request/teardown.\n"
+        "- If body/params violate schema, fix them according to body_schema and params_schema.\n\n"
         "The Static Validation Gate found schema or undeclared-variable errors in the following generated test cases.\n"
         "Fix ONLY what is broken so each test case passes validation with status 'Valid':\n"
         "- If a {{var}} is reported as undeclared/unextracted, either add the missing prerequisite step with extract_json "
