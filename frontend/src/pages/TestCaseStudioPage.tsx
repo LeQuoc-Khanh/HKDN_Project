@@ -160,7 +160,7 @@ export function TestCaseStudioPage({
 
           <select
             value={endpointFilter}
-            onChange={(e) => setEndpointFilter(e.target.value)}
+            onChange={(e) => {setSelectedIds(new Set()); setEndpointFilter(e.target.value);}}
             className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs text-slate-700"
           >
             <option value="ALL">Tất cả Endpoints</option>
@@ -173,7 +173,7 @@ export function TestCaseStudioPage({
 
           <select
             value={typeFilter}
-            onChange={(e) => setTypeFilter(e.target.value as TestType | "ALL")}
+            onChange={(e) => {setSelectedIds(new Set()); setTypeFilter(e.target.value as TestType | "ALL");}}
             className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs text-slate-700"
           >
             <option value="ALL">Mọi loại test</option>
@@ -184,7 +184,7 @@ export function TestCaseStudioPage({
 
           <select
             value={statusFilter}
-            onChange={(e) => setStatusFilter(e.target.value as ValidationStatus | "ALL")}
+            onChange={(e) => {setSelectedIds(new Set()); setStatusFilter(e.target.value as ValidationStatus | "ALL");}}
             className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs text-slate-700"
           >
             <option value="ALL">Mọi trạng thái Gate</option>

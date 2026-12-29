@@ -1,320 +1,141 @@
-import { useMemo, useState } from "react";
-import {
-  CheckCircle2,
-  ChevronDown,
-  ChevronRight,
-  Clock,
-  Loader2,
-  Play,
-  XCircle,
-} from "lucide-react";
-import {
-  FailureCategoryBadge,
-  RunStatusBadge,
-  TeardownBadge,
-} from "../components/Badges";
-import type {
-  DeclarativeTestSpec,
-  RunBatchSummary,
-  RunExecuteResponse,
-} from "../types/contracts";
+import {useState, useEffect} from "react";
+import {Activity,ArrowRight,ChevronDown,ChevronRight,Check,CircleAlert,Clock3,Download,FlaskConical,History,Play,Search,Settings2,X,ChartNoAxesCombined} from "lucide-react";
+import type {RunExecuteResponse,RunBatchSummary,DeclarativeTestSpec,ExecutionResult} from "../types/contracts";
+import sampleData from "../sample.json";
 
-interface Props {
-  targetBaseUrl: string;
-  onChangeTargetBaseUrl: (url: string) => void;
-  runBatches: RunBatchSummary[];
-  activeRun: RunExecuteResponse | null;
-  tests: DeclarativeTestSpec[];
-  running: boolean;
-  onSelectBatch: (batchId: string) => void;
-  onRunAllTests: () => Promise<void>;
+const sample = sampleData as unknown as RunExecuteResponse;
+const examples: Record<string,string> = {tc_01:"Đặt hàng từ giỏ đang mở",tc_02:"Cập nhật số lượng ở biên trên (99)",tc_03:"Từ chối số lượng bằng 0"};
+const filters = ["ALL","PASS","FAIL","ERROR"] as const;
+const labels = ["Tất cả","Pass","Fail","Error"];
+type Props = {
+  targetBaseUrl:string; onChangeTargetBaseUrl:(url:string)=>void;
+  runBatches:RunBatchSummary[]; activeRun:RunExecuteResponse|null; tests:DeclarativeTestSpec[];
+  running:boolean; onSelectBatch:(id:string)=>void; onRunAllTests:()=>Promise<void>;
+  onPrepare:()=>void; onReview:()=>void; specName:string;
+};
+function exportRun(run:RunExecuteResponse,demo:boolean){
+  // Export metrics only. Headers and payloads can contain secrets.
+  const rows=run.results.map(r=>[r.test_id,r.overall_status,r.tiers.http_status.expected,
+    r.tiers.http_status.actual,r.tiers.response_schema.passed,r.tiers.business_state.passed,r.teardown_status,r.latency_ms]);
+  const csv=[["test_id","status","expected","actual","schema","business","teardown","ms"],...rows]
+    .map(row=>row.map(cell=>'"'+String(cell??"").replace(/^[=+@-]/,"'$&").replaceAll('"','""')+'"').join(",")).join("\r\n");
+  const link=document.createElement("a");
+  link.href=URL.createObjectURL(new Blob(["\uFEFF",csv],{type:"text/csv;charset=utf-8"}));
+  link.download=(demo?"DEMO-":"")+run.run_batch_id+".csv";
+  link.click();
+  setTimeout(()=>URL.revokeObjectURL(link.href),2000);
 }
-
-export function ExecutionDashboardPage({
-  targetBaseUrl,
-  onChangeTargetBaseUrl,
-  runBatches,
-  activeRun,
-  tests,
-  running,
-  onSelectBatch,
-  onRunAllTests,
-}: Props) {
-  const [expanded, setExpanded] = useState<Set<string>>(new Set());
-
-  const testMap = useMemo(
-    () => new Map(tests.map((t) => [t.test_id, t])),
-    [tests]
-  );
-
-  const toggleExpand = (id: string) => {
-    setExpanded((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-  };
-
-  const summary = activeRun?.summary;
-
-  return (
-    <div className="space-y-5">
-      {/* Control Bar */}
-      <div className="flex flex-wrap items-end justify-between gap-3 rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
-        <div className="flex flex-1 flex-wrap items-end gap-3">
-          <div className="min-w-[260px] flex-1">
-            <label className="mb-1 block text-xs font-semibold text-slate-600">
-              Target Backend V1 URL
-            </label>
-            <input
-              type="url"
-              value={targetBaseUrl}
-              onChange={(e) => onChangeTargetBaseUrl(e.target.value)}
-              placeholder="https://minishop.ivshcm.com"
-              className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm focus:border-indigo-500 focus:outline-none"
-            />
-          </div>
-
-          {runBatches.length > 0 && (
-            <div className="min-w-[220px]">
-              <label className="mb-1 block text-xs font-semibold text-slate-600">
-                Lịch sử Run Batches
-              </label>
-              <select
-                value={activeRun?.run_batch_id || ""}
-                onChange={(e) => onSelectBatch(e.target.value)}
-                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700"
-              >
-                {runBatches.map((b) => (
-                  <option key={b.run_batch_id} value={b.run_batch_id}>
-                    {b.run_batch_id} ({b.passed}/{b.total} PASS)
-                  </option>
-                ))}
-              </select>
-            </div>
-          )}
-        </div>
-
-        <button
-          type="button"
-          disabled={running || tests.length === 0}
-          onClick={onRunAllTests}
-          className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white shadow-xs hover:bg-emerald-700 disabled:opacity-50"
-        >
-          {running ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />}
-          {running ? "Đang thực thi..." : `Chạy toàn bộ (${tests.length} tests)`}
-        </button>
-      </div>
-
-      {/* KPI & Coverage Cards */}
-      {summary ? (
-        <div className="grid grid-cols-2 gap-3 lg:grid-cols-7">
-          <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
-            <div className="text-xs text-slate-500">Total Executed</div>
-            <div className="mt-1 text-2xl font-bold text-slate-900">{summary.total}</div>
-          </div>
-          <div className="rounded-xl border border-emerald-200 bg-emerald-50/50 p-4 shadow-xs">
-            <div className="text-xs text-emerald-700">Passed</div>
-            <div className="mt-1 text-2xl font-bold text-emerald-800">{summary.passed}</div>
-          </div>
-          <div className="rounded-xl border border-rose-200 bg-rose-50/50 p-4 shadow-xs">
-            <div className="text-xs text-rose-700">Unexpected Fail</div>
-            <div className="mt-1 text-2xl font-bold text-rose-800">{summary.failed}</div>
-          </div>
-          <div className="rounded-xl border border-amber-200 bg-amber-50/60 p-4 shadow-xs">
-            <div className="text-xs text-amber-800">Setup Errors</div>
-            <div className="mt-1 text-2xl font-bold text-amber-900">
-              {summary.setup_errors ?? summary.errors}
-            </div>
-          </div>
-          <div className="rounded-xl border border-teal-200 bg-white p-4 shadow-xs">
-            <div className="flex items-center justify-between text-xs text-teal-700">
-              <span>Executable Rate</span>
-              <span className="font-bold">
-                {summary.executable_test_rate_pct ?? 0}%
-              </span>
-            </div>
-            <div className="mt-2.5 h-2 w-full overflow-hidden rounded-full bg-teal-100">
-              <div
-                className="h-full rounded-full bg-teal-600 transition-all"
-                style={{
-                  width: `${Math.min(100, summary.executable_test_rate_pct ?? 0)}%`,
-                }}
-              />
-            </div>
-          </div>
-          <div className="rounded-xl border border-indigo-200 bg-white p-4 shadow-xs">
-            <div className="flex items-center justify-between text-xs text-indigo-700">
-              <span>Endpoint Coverage</span>
-              <span className="font-bold">{summary.endpoint_coverage_pct}%</span>
-            </div>
-            <div className="mt-2.5 h-2 w-full overflow-hidden rounded-full bg-indigo-100">
-              <div
-                className="h-full rounded-full bg-indigo-600 transition-all"
-                style={{ width: `${Math.min(100, summary.endpoint_coverage_pct)}%` }}
-              />
-            </div>
-          </div>
-          <div className="rounded-xl border border-violet-200 bg-white p-4 shadow-xs">
-            <div className="flex items-center justify-between text-xs text-violet-700">
-              <span>Method Coverage</span>
-              <span className="font-bold">{summary.method_coverage_pct}%</span>
-            </div>
-            <div className="mt-2.5 h-2 w-full overflow-hidden rounded-full bg-violet-100">
-              <div
-                className="h-full rounded-full bg-violet-600 transition-all"
-                style={{ width: `${Math.min(100, summary.method_coverage_pct)}%` }}
-              />
-            </div>
-          </div>
-        </div>
-      ) : (
-        <div className="rounded-xl border border-dashed border-slate-300 bg-white p-10 text-center text-sm text-slate-400">
-          Chưa có kết quả thực thi nào. Bấm <strong>Chạy toàn bộ</strong> hoặc chọn test từ{" "}
-          <strong>AI Test Case Studio</strong> để chạy trên Backend V1.
-        </div>
-      )}
-
-      {/* Results Table with 3-Tier Assertion Breakdown */}
-      {activeRun && (
-        <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xs">
-          <div className="border-b border-slate-200 px-4 py-3 text-xs font-semibold uppercase tracking-wide text-slate-500">
-            Batch: <code className="text-slate-800">{activeRun.run_batch_id}</code> — 3-Tier Assertion Results
-          </div>
-
-          <div className="divide-y divide-slate-100">
-            {activeRun.results.map((res, idx) => {
-              const rowKey = `${res.test_id}_${idx}`;
-              const isOpen = expanded.has(rowKey);
-              const tc = testMap.get(res.test_id);
-              const t1 = res.tiers.http_status;
-              const t2 = res.tiers.response_schema;
-              const t3 = res.tiers.business_state;
-
-              return (
-                <div key={rowKey} className="text-sm">
-                  <div
-                    onClick={() => toggleExpand(rowKey)}
-                    className="flex cursor-pointer flex-wrap items-center justify-between gap-3 px-4 py-3 hover:bg-slate-50"
-                  >
-                    <div className="flex min-w-0 flex-1 items-center gap-2.5">
-                      {isOpen ? (
-                        <ChevronDown className="h-4 w-4 shrink-0 text-slate-400" />
-                      ) : (
-                        <ChevronRight className="h-4 w-4 shrink-0 text-slate-400" />
-                      )}
-                      <RunStatusBadge status={res.overall_status} />
-                      <FailureCategoryBadge category={res.failure_category} />
-                      <div className="min-w-0">
-                        <div className="truncate font-semibold text-slate-900">
-                          {tc?.title || res.test_id}
-                        </div>
-                        <div className="truncate font-mono text-[11px] text-slate-500">
-                          {res.request_sent?.method || tc?.request.method}{" "}
-                          {res.request_sent?.url || tc?.request.path}
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-2 text-xs">
-                      <TierPill label={`T1 HTTP ${t1.actual ?? "-"}/${t1.expected}`} passed={t1.passed} />
-                      <TierPill label="T2 Schema" passed={t2.passed} />
-                      <TierPill label="T3 Business" passed={t3.passed} />
-                      <TeardownBadge status={res.teardown_status} />
-                      <span className="inline-flex items-center gap-1 font-mono text-xs text-slate-500">
-                        <Clock className="h-3 w-3" /> {res.latency_ms}ms
-                      </span>
-                    </div>
-                  </div>
-
-                  {isOpen && (
-                    <div className="space-y-4 border-t border-slate-100 bg-slate-50/70 px-5 py-4">
-                      <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
-                        <div className="rounded-lg border border-slate-200 bg-white p-3">
-                          <div className="text-xs font-bold text-slate-700">
-                            Tier 1: HTTP Status
-                          </div>
-                          <div className="mt-1 text-xs text-slate-600">
-                            Expected: <strong>{t1.expected}</strong> | Actual:{" "}
-                            <strong>{t1.actual ?? "N/A"}</strong>
-                          </div>
-                        </div>
-                        <div className="rounded-lg border border-slate-200 bg-white p-3">
-                          <div className="text-xs font-bold text-slate-700">
-                            Tier 2: Response Schema
-                          </div>
-                          {t2.errors.length === 0 ? (
-                            <div className="mt-1 text-xs text-emerald-700">
-                              Khớp 100% OpenAPI Response Schema
-                            </div>
-                          ) : (
-                            <ul className="mt-1 list-disc pl-4 text-xs text-rose-700">
-                              {t2.errors.map((e, i) => (
-                                <li key={i}>{e}</li>
-                              ))}
-                            </ul>
-                          )}
-                        </div>
-                        <div className="rounded-lg border border-slate-200 bg-white p-3">
-                          <div className="text-xs font-bold text-slate-700">
-                            Tier 3: Business State
-                          </div>
-                          <div
-                            className={`mt-1 text-xs ${
-                              t3.passed ? "text-emerald-700" : "text-rose-700"
-                            }`}
-                          >
-                            {t3.detail}
-                          </div>
-                        </div>
-                      </div>
-
-                      <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                        <div>
-                          <div className="mb-1 text-xs font-semibold text-slate-600">
-                            Request Sent
-                          </div>
-                          <pre className="max-h-56 overflow-auto rounded-lg bg-slate-900 p-3 text-[11px] text-slate-100">
-                            {JSON.stringify(res.request_sent, null, 2)}
-                          </pre>
-                        </div>
-                        <div>
-                          <div className="mb-1 text-xs font-semibold text-slate-600">
-                            Response Received
-                          </div>
-                          <pre className="max-h-56 overflow-auto rounded-lg bg-slate-900 p-3 text-[11px] text-slate-100">
-                            {JSON.stringify(res.response_received, null, 2)}
-                          </pre>
-                        </div>
-                      </div>
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        </div>
-      )}
+function JsonBox({title,data}:{title:string;data:unknown}){
+  return <div><strong>{title}</strong><pre>{JSON.stringify(data,(key,val)=>
+    /authorization|token|password|secret|cookie|api[-_]?key/i.test(key)?"••••":val,2)??"—"}</pre></div>
+}
+function Detail({result:r}:{result:ExecutionResult}){
+  const {http_status:h,response_schema:s,business_state:b}=r.tiers;
+  return <div className="detail">
+    <div className="checks">
+      <div><strong>T1 · HTTP Status</strong><p>Kỳ vọng {h.expected} · Thực tế {h.actual??"—"}</p></div>
+      <div><strong>T2 · Response Schema</strong><p>{s.errors.join(" · ")||"Không ghi nhận lỗi schema."}</p></div>
+      <div><strong>T3 · Business State</strong><p>{b.detail||"Không có đối chiếu bổ sung."}</p></div>
     </div>
-  );
+    <div className="payload"><JsonBox title="Request Sent" data={r.request_sent}/><JsonBox title="Response Received" data={r.response_received}/></div>
+  </div>
 }
-
-function TierPill({ label, passed }: { label: string; passed: boolean }) {
-  return (
-    <span
-      className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ${
-        passed
-          ? "bg-emerald-50 text-emerald-700"
-          : "bg-rose-50 text-rose-700"
-      }`}
-    >
-      {passed ? (
-        <CheckCircle2 className="h-3 w-3" />
-      ) : (
-        <XCircle className="h-3 w-3" />
-      )}
-      {label}
-    </span>
-  );
+export function ExecutionDashboardPage(p:Props){
+  const [preview,setPreview]=useState(false);
+  const [config,setConfig]=useState(false);
+  const [filter,setFilter]=useState<typeof filters[number]>("ALL");
+  const [query,setQuery]=useState("");
+  const [open,setOpen]=useState("");
+  const offline=location.protocol==="file:";
+  const demo=preview||!p.activeRun;
+  const run=demo?sample:p.activeRun!;
+  const {summary:s,results}=run;
+  const counts=[s.total,s.passed,s.failed,s.errors];
+  const pct=(n:number)=>s.total?Math.round(n/s.total*1000)/10:0;
+  const pass=pct(s.passed);
+  const cover=[
+    ["Test chạy được",s.executable_test_rate_pct??pct(s.total-(s.setup_errors??s.errors)),"#7254ed"],
+    ["Endpoint Coverage",s.endpoint_coverage_pct,"#3386ef"],
+    ["Method Coverage",s.method_coverage_pct,"#12b49c"]
+  ] as const;
+  const avg=results.length?Math.round(results.reduce((sum,r)=>sum+r.latency_ms,0)/results.length):0;
+  const names=new Map(p.tests.map(t=>[t.test_id,t.title]));
+  const rows=results.map(r=>({
+    r, title:(demo?examples[r.test_id]:names.get(r.test_id))||r.test_id,
+    method:String(r.request_sent?.method??"—"),
+    path:String(r.request_sent?.url??"").replace(/^https?:\/\/[^/]+/,"")
+  })).filter(({r,title,method,path})=>(filter==="ALL"||r.overall_status===filter)&&
+      [title,method,path,r.test_id,r.teardown_status,r.failure_category].join(" ").toLowerCase().includes(query.trim().toLowerCase()));
+  useEffect(()=>{setFilter("ALL");setOpen("");setQuery("")},[run.run_batch_id]);
+  useEffect(()=>{setPreview(false)},[p.activeRun]);
+  return <div className="dash">
+    <div className="heading">
+      <div><h1>Execution Dashboard</h1>
+        <p>{demo?"MiniShop V1":p.specName} <span> / </span>{demo?"Báo cáo mẫu · Không gửi request":run.run_batch_id}</p></div>
+      <div className="tools">
+        {!offline&&<button className="soft" aria-expanded={config} onClick={()=>setConfig(!config)}><Settings2 size={16}/>Cấu hình</button>}
+        <button className="soft" onClick={()=>exportRun(run,demo)}><Download size={16}/>Xuất CSV</button>
+        {offline?<button className="primary" onClick={()=>{setFilter("FAIL");setQuery("");setOpen("tc_03")}}>Xem test lỗi <ArrowRight size={16}/></button>:p.tests.length?<button disabled={p.running} className="primary" onClick={p.onRunAllTests}><Play size={15} fill="currentColor"/>{p.running?"Đang chạy…":"Chạy toàn bộ ("+p.tests.length+")"}</button>:
+        <button className="primary" onClick={p.onPrepare}><FlaskConical size={16}/>Tạo test case<ArrowRight size={16}/></button>}
+      </div>
+    </div>
+    {config&&<div className="card config"><label>Target Backend V1 URL<input type="url" value={p.targetBaseUrl} onChange={e=>p.onChangeTargetBaseUrl(e.target.value)}/></label>
+      <button className="soft" onClick={p.onReview}>Chọn test trong Studio</button></div>}
+    <div className="overview">
+      <section className="score card">
+        <div className="cap"><h2><Activity size={18}/>Kết quả kiểm thử</h2>
+          <span className="mode">{demo?"DỮ LIỆU MẪU":"ĐÃ THỰC THI"}</span>
+        </div>
+        <div className="scorebody">
+          <div className="ring" style={{background:s.total?`conic-gradient(#46e2bb 0 ${pass}%,#ff8095 ${pass}% ${pct(s.passed+s.failed)}%,#ffcc6c 0)`:"#45465e"}}>
+            <div><b>{pass}%</b><span>Tỷ lệ đạt</span></div>
+          </div>
+          <div className="stats">
+            {["Tổng số test","Pass","Fail","Error"].map((name,i)=>
+              <button key={name} onClick={()=>setFilter(filters[i])}><i/>{name}<b>{counts[i]}</b></button>)}
+          </div>
+        </div>
+      </section>
+      <section className="coverage card">
+        <div className="cap"><h2><ChartNoAxesCombined size={19}/>Độ phủ & hiệu suất</h2>
+        <span title="Thời gian phản hồi trung bình của request chính"><Clock3 size={14}/>{avg} ms TB</span></div>
+        {cover.map(([label,v,color])=><div className="metric" key={label}><div>{label}<b>{v}%</b></div>
+          <div className="track"><div style={{width:Math.max(0,Math.min(100,v))+"%",background:color}}/></div></div>)}
+      </section>
+    </div>
+    <section className="card log">
+      <div className="cap"><h2>Chi tiết kiểm thử <small>{rows.length}</small></h2>
+        {p.runBatches.length>0&&<label className="history"><History size={16}/>
+          <select aria-label="Lịch sử chạy" value={demo?"":run.run_batch_id} onChange={e=>{
+            if(!e.target.value)setPreview(true);
+            else {setPreview(false);if(e.target.value!==p.activeRun?.run_batch_id)p.onSelectBatch(e.target.value)}
+          }}>
+            <option value="">Báo cáo mẫu</option>
+            {p.runBatches.map(b=><option key={b.run_batch_id} value={b.run_batch_id}>{b.run_batch_id} · {b.passed}/{b.total} PASS</option>)}
+          </select></label>}
+      </div>
+      <div className="bar">
+        <div className="seg">{filters.map((f,i)=><button key={f} aria-pressed={filter===f} onClick={()=>setFilter(f)}>{labels[i]} <b>{counts[i]}</b></button>)}</div>
+        <label className="find"><Search size={16}/><input type="search" placeholder="Tìm tên test, API, ID…" aria-label="Tìm kết quả" value={query} onChange={e=>setQuery(e.target.value)}/></label>
+      </div>
+      <div className="rline rhead"><span>Test case</span><span>Kết quả</span><span>HTTP</span><span>Schema</span><span>Business</span><span>Teardown</span><span>Thời gian</span></div>
+      {rows.map(({r,title,method,path})=>{
+        const key=r.test_id, show=open===key, t=r.tiers, h=t.http_status;
+        return <div key={key} className="entry">
+          <button aria-expanded={show} className="rline data" onClick={()=>setOpen(show?"":key)}>
+            <span className="testname">{show?<ChevronDown/>:<ChevronRight/>}
+              <span><strong>{title}</strong><code title={path}><b className={method}>{method}</b>{path.replace(/[0-9a-f]{8}-[0-9a-f-]{27}/gi,"{id}")}</code></span>
+            </span>
+            <span><b className={"pill "+r.overall_status} title={r.failure_category}>{r.overall_status}</b></span>
+            <span className={h.passed?"good":"bad"} title="Thực tế / Kỳ vọng">{h.actual??"—"} / {h.expected}</span>
+            {[t.response_schema,t.business_state].map((v,i)=><span className="tick" key={i}>{r.overall_status==="ERROR"?"—":v.passed?<Check aria-label="Đạt"/>:<X aria-label="Không đạt"/>}</span>)}
+            <span className={"cleanup "+r.teardown_status}>{r.teardown_status}</span>
+            <span className="time">{r.latency_ms} ms</span>
+          </button>
+          {show&&<Detail result={r}/>}
+        </div>
+      })}
+      {!rows.length&&<div className="nothing"><CircleAlert size={18}/>Không có kết quả phù hợp. <button onClick={()=>{setFilter("ALL");setQuery("")}}>Xóa bộ lọc</button></div>}
+    </section>
+  </div>
 }
