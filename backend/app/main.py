@@ -6,6 +6,7 @@ from app.api import runs, swagger, tests
 from app.core.config import settings
 from app.db.database import init_db
 from app.services.runner import BatchClients
+from app.skills import list_skills
 
 
 @asynccontextmanager
@@ -40,4 +41,14 @@ app.include_router(runs.router)
 @app.get("/")
 @app.get("/health")
 def health_check():
-    return {"status": "ok", "service": "ai-api-testing-platform"}
+    return {
+        "status": "ok",
+        "service": "ai-api-testing-platform",
+        "ai_model": settings.GEMINI_MODEL,
+        "gemini_keys_count": len(settings.GEMINI_API_KEYS),
+    }
+
+
+@app.get("/api/skills")
+def get_ai_skills():
+    return {"skills": list_skills()}

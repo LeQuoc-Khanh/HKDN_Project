@@ -12,11 +12,15 @@ import { ExecutionDashboardPage } from "./pages/ExecutionDashboardPage";
 import { TestCaseStudioPage } from "./pages/TestCaseStudioPage";
 import { api } from "./services/api";
 import type {
+  AiSkillInfo,
   DeclarativeTestSpec,
   EndpointSpec,
   RunBatchSummary,
   RunExecuteResponse,
+  SrsMappingResponse,
+  SrsTestCoverageResponse,
   SwaggerSpecSummary,
+  TestReviewResponse,
 } from "./types/contracts";
 
 type TabKey = "explorer" | "studio" | "dashboard";
@@ -31,13 +35,20 @@ export default function App() {
   const [activeSpecId, setActiveSpecId] = useState<string | null>(null);
   const [endpoints, setEndpoints] = useState<EndpointSpec[]>([]);
   const [tests, setTests] = useState<DeclarativeTestSpec[]>([]);
+  const [srsMapping, setSrsMapping] = useState<SrsMappingResponse | null>(null);
+  const [srsCoverage, setSrsCoverage] = useState<SrsTestCoverageResponse | null>(null);
+  const [reviewResult, setReviewResult] = useState<TestReviewResponse | null>(null);
+  const [skills, setSkills] = useState<AiSkillInfo[]>([]);
   const [runBatches, setRunBatches] = useState<RunBatchSummary[]>([]);
   const [activeRun, setActiveRun] = useState<RunExecuteResponse | null>(null);
   const [targetBaseUrl, setTargetBaseUrl] = useState("https://minishop.ivshcm.com");
 
   const [importing, setImporting] = useState(false);
+  const [mappingSrs, setMappingSrs] = useState(false);
   const [generating, setGenerating] = useState(false);
   const [validating, setValidating] = useState(false);
+  const [reviewing, setReviewing] = useState(false);
+  const [exporting, setExporting] = useState(false);
   const [running, setRunning] = useState(false);
 
   const notify = (msg: string) => {
@@ -46,12 +57,17 @@ export default function App() {
   };
 
   const loadSpecData = useCallback(async (specId: string) => {
-    const [eps, tcs] = await Promise.all([
+    const [eps, tcs, mapping, cov] = await Promise.all([
       api.getSpecEndpoints(specId),
       api.listTests({ spec_id: specId }),
+      api.getSrsMapping(specId).catch(() => null),
+      api.getSrsCoverage(specId).catch(() => null),
     ]);
     setEndpoints(eps);
     setTests(tcs);
+    setSrsMapping(mapping);
+    setSrsCoverage(cov);
+    setReviewResult(null);
   }, []);
 
   const bootstrap = useCallback(async () => {
@@ -59,12 +75,14 @@ export default function App() {
       await api.checkHealth();
       setBackendOnline(true);
       setErrorMsg(null);
-      const [specList, batches] = await Promise.all([
+      const [specList, batches, skillRes] = await Promise.all([
         api.listSpecs(),
         api.listRuns(),
+        api.listSkills().catch(() => ({ skills: [] })),
       ]);
       setSpecs(specList);
       setRunBatches(batches);
+      setSkills(skillRes.skills || []);
       if (specList.length > 0) {
         const latestSpecId = specList[0].spec_id;
         setActiveSpecId(latestSpecId);
@@ -111,6 +129,9 @@ export default function App() {
       setActiveSpecId(res.spec_id);
       setEndpoints(res.endpoints);
       setTests([]);
+      setSrsMapping(null);
+      setSrsCoverage(null);
+      setReviewResult(null);
       notify(`Đã import & parse thành công ${res.endpoints_count} endpoints!`);
     } catch (err: any) {
       setErrorMsg(err?.message || "Import Swagger thất bại");
@@ -119,19 +140,109 @@ export default function App() {
     }
   };
 
-  const handleGenerateTests = async (endpointIds: string[]) => {
+  const handleLoadSrsSample = async () => {
+    try {
+      const sample = await api.getSrsSample();
+      notify("Đã nạp sẵn SRS MiniShop v1.0 mẫu — bấm 'Compare & Map SRS ↔ Swagger' để phân tích.");
+      return sample;
+    } catch (err: any) {
+      setErrorMsg(err?.message || "Không tải được SRS mẫu");
+      return null;
+    }
+  };
+
+  const handleAnalyzeSrs = async (payload: { srs_name: string; srs_content: string }) => {
     if (!activeSpecId) return;
-    if (tests.some(t => endpointIds.includes(t.endpoint_id)) &&
-        !window.confirm("Sinh lại test có thể thay thế test cũ của các API đã chọn. Tiếp tục?")) return;
+    setMappingSrs(true);
+    setErrorMsg(null);
+    try {
+      const res = await api.analyzeSrsMapping(activeSpecId, payload);
+      setSrsMapping(res);
+      const cov = await api.getSrsCoverage(activeSpecId).catch(() => null);
+      setSrsCoverage(cov);
+      notify(
+        `Đã đối chiếu SRS ↔ Swagger (${res.summary.total_requirements} yêu cầu, độ phủ Swagger ${res.summary.srs_coverage_pct}%).`
+      );
+    } catch (err: any) {
+      setErrorMsg(err?.message || "Phân tích SRS ↔ Swagger thất bại");
+    } finally {
+      setMappingSrs(false);
+    }
+  };
+
+  const handleReviewTests = async (ids: string[]) => {
+    if (!activeSpecId) return;
+    setReviewing(true);
+    setErrorMsg(null);
+    try {
+      const res = await api.reviewTests(activeSpecId, ids);
+      setReviewResult(res);
+      notify(
+        `QA Senior (${res.skill_used}) đã review ${res.items.length} tests — Điểm TB: ${res.average_score}/100 (${res.approved} Approved).`
+      );
+    } catch (err: any) {
+      setErrorMsg(err?.message || "QA Senior Review thất bại");
+    } finally {
+      setReviewing(false);
+    }
+  };
+
+  const handleExportPlaywright = async (ids: string[]) => {
+    if (!activeSpecId) return;
+    setExporting(true);
+    setErrorMsg(null);
+    try {
+      const { filename } = await api.exportPlaywright({
+        spec_id: activeSpecId,
+        test_case_ids: ids,
+        target_base_url: targetBaseUrl,
+      });
+      notify(`Đã tải Playwright script: ${filename}`);
+    } catch (err: any) {
+      setErrorMsg(err?.message || "Xuất Playwright script thất bại");
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const handleGenerateTests = async (
+    endpointIds: string[],
+    options?: {
+      srs_content?: string;
+      srs_name?: string;
+      enforce_srs_coverage?: boolean;
+    }
+  ) => {
+    if (!activeSpecId) return;
+    if (
+      tests.some((t) => endpointIds.includes(t.endpoint_id)) &&
+      !window.confirm(
+        "Sinh lại test có thể thay thế test cũ của các API đã chọn. Tiếp tục?"
+      )
+    )
+      return;
     setGenerating(true);
     setErrorMsg(null);
     try {
-      const created = await api.generateTests(activeSpecId, endpointIds);
-      const allTests = await api.listTests({ spec_id: activeSpecId });
+      const created = await api.generateTests(activeSpecId, endpointIds, {
+        srs_content: options?.srs_content,
+        srs_name: options?.srs_name,
+        enforce_srs_coverage: options?.enforce_srs_coverage ?? true,
+      });
+      const [allTests, mapping, cov] = await Promise.all([
+        api.listTests({ spec_id: activeSpecId }),
+        api.getSrsMapping(activeSpecId).catch(() => null),
+        api.getSrsCoverage(activeSpecId).catch(() => null),
+      ]);
       setTests(allTests);
+      if (mapping) setSrsMapping(mapping);
+      setSrsCoverage(cov);
       setActiveTab("studio");
+      const covText = cov
+        ? ` · Độ phủ SRS: ${cov.covered_requirements}/${cov.applicable_requirements} (${cov.srs_test_coverage_pct}%)`
+        : "";
       notify(
-        `AI đã sinh ${created.length} test cases và chạy qua Static Validation Gate!`
+        `AI đã sinh ${created.length} test cases và kiểm duyệt qua Validation Gate${covText}!`
       );
     } catch (err: any) {
       setErrorMsg(err?.message || "Sinh test bằng AI thất bại");
@@ -159,7 +270,12 @@ export default function App() {
   const handleUpdateTest = async (testId: string, spec: DeclarativeTestSpec) => {
     await api.updateTest(testId, spec);
     if (activeSpecId) {
-      setTests(await api.listTests({ spec_id: activeSpecId }));
+      const [allTests, cov] = await Promise.all([
+        api.listTests({ spec_id: activeSpecId }),
+        api.getSrsCoverage(activeSpecId).catch(() => null),
+      ]);
+      setTests(allTests);
+      setSrsCoverage(cov);
     }
     notify("Đã lưu và kiểm duyệt lại test case.");
   };
@@ -168,6 +284,9 @@ export default function App() {
     try {
       await api.deleteTest(testId);
       setTests((prev) => prev.filter((t) => t.test_id !== testId));
+      if (activeSpecId) {
+        api.getSrsCoverage(activeSpecId).then(setSrsCoverage).catch(() => {});
+      }
       notify("Đã xóa test case.");
     } catch (err: any) {
       setErrorMsg(err?.message || "Xóa test case thất bại");
@@ -179,6 +298,9 @@ export default function App() {
       const res = await api.bulkDeleteTests(ids);
       const idSet = new Set(ids);
       setTests((prev) => prev.filter((t) => !idSet.has(t.test_id)));
+      if (activeSpecId) {
+        api.getSrsCoverage(activeSpecId).then(setSrsCoverage).catch(() => {});
+      }
       notify(`Đã xóa ${res.deleted_count} test cases.`);
     } catch (err: any) {
       setErrorMsg(err?.message || "Xóa hàng loạt thất bại");
@@ -272,10 +394,15 @@ export default function App() {
               specs={specs}
               activeSpecId={activeSpecId}
               endpoints={endpoints}
+              srsMapping={srsMapping}
+              skills={skills}
               importing={importing}
+              mappingSrs={mappingSrs}
               generating={generating}
               onSelectSpec={handleSelectSpec}
               onImportSwagger={handleImportSwagger}
+              onLoadSrsSample={handleLoadSrsSample}
+              onAnalyzeSrs={handleAnalyzeSrs}
               onGenerateTests={handleGenerateTests}
             />
           )}
@@ -284,9 +411,22 @@ export default function App() {
             <TestCaseStudioPage
               endpoints={endpoints}
               tests={tests}
+              srsCoverage={srsCoverage}
+              reviewResult={reviewResult}
+              generating={generating}
               validating={validating}
+              reviewing={reviewing}
+              exporting={exporting}
               running={running}
+              onRegenerateFullSrs={() =>
+                handleGenerateTests(
+                  endpoints.map((e) => e.endpoint_id),
+                  { enforce_srs_coverage: true }
+                )
+              }
               onValidateTests={handleValidateTests}
+              onReviewTests={handleReviewTests}
+              onExportPlaywright={handleExportPlaywright}
               onUpdateTest={handleUpdateTest}
               onDeleteTest={handleDeleteTest}
               onBulkDeleteTests={handleBulkDeleteTests}

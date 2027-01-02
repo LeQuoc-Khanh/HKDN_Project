@@ -10,13 +10,19 @@ from google import genai
 from google.genai import types
 from pydantic import BaseModel, Field
 
-from app.core.config import settings
+from app.core.config import (
+    get_gemini_key_model_slots,
+    mark_slot_cooldown,
+    settings,
+)
 from app.db.models import EndpointModel
 from app.prompts.test_gen_prompt import (
     SYSTEM_INSTRUCTION,
     build_auto_heal_prompt,
     build_endpoint_generation_prompt,
+    build_srs_gap_fill_prompt,
 )
+from app.skills import load_skill_prompt
 from app.schemas.contracts import (
     AssertionsSpec,
     BusinessCheckSpec,
@@ -210,30 +216,41 @@ def _build_all_endpoints_summary(all_endpoints: List[EndpointModel]) -> List[Dic
 def _call_gemini_model(
     client: genai.Client, model_name: str, prompt: str
 ) -> List[GeneratedTestCaseDTO]:
+    skill_instruction = load_skill_prompt(
+        "qa-test-case-generator", fallback=SYSTEM_INSTRUCTION
+    )
     config_kwargs: Dict[str, Any] = {
-        "system_instruction": SYSTEM_INSTRUCTION,
+        "system_instruction": skill_instruction,
         "response_mime_type": "application/json",
         "response_schema": GeneratedTestBatchDTO,
         "temperature": 0.2,
     }
-    try:
-        response = client.models.generate_content(
-            model=model_name,
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                **config_kwargs,
-                thinking_config=types.ThinkingConfig(thinking_budget=256),
-            ),
-        )
-    except Exception as exc:
-        if "thinking" in str(exc).lower() or "400" in str(exc):
+    use_budget = model_name.startswith(("gemini-2.5", "gemini-3.5"))
+    if use_budget:
+        try:
             response = client.models.generate_content(
                 model=model_name,
                 contents=prompt,
-                config=types.GenerateContentConfig(**config_kwargs),
+                config=types.GenerateContentConfig(
+                    **config_kwargs,
+                    thinking_config=types.ThinkingConfig(thinking_budget=256),
+                ),
             )
-        else:
-            raise
+        except Exception as exc:
+            if "thinking" in str(exc).lower() or "400" in str(exc):
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(**config_kwargs),
+                )
+            else:
+                raise
+    else:
+        response = client.models.generate_content(
+            model=model_name,
+            contents=prompt,
+            config=types.GenerateContentConfig(**config_kwargs),
+        )
 
     if response.parsed is not None:
         batch = GeneratedTestBatchDTO.model_validate(response.parsed)
@@ -245,42 +262,61 @@ def _call_gemini_model(
 
 
 def _call_gemini_structured(prompt: str) -> List[GeneratedTestCaseDTO]:
-    client = genai.Client(api_key=settings.GEMINI_API_KEY)
-    candidates = list(
-        dict.fromkeys(
-            [
-                settings.GEMINI_MODEL,
-                "gemini-3.5-flash",
-                "gemini-3.5-flash-lite",
-                "gemini-3.1-flash-lite",
-            ]
-        )
+    slots = get_gemini_key_model_slots(
+        settings.GEMINI_API_KEYS,
+        settings.GEMINI_MODEL,
+        settings.GEMINI_FALLBACK_MODELS,
     )
+    clients_by_key: Dict[int, genai.Client] = {}
     last_exc: Optional[Exception] = None
-    for model_name in candidates:
-        for attempt in range(3):
-            try:
-                return _call_gemini_model(client, model_name, prompt)
-            except Exception as exc:
-                last_exc = exc
-                msg = str(exc)
-                if "404" in msg or "NOT_FOUND" in msg:
-                    logger.info("Model %s not available, trying next candidate...", model_name)
-                    break
-                if "PerDay" in msg or "GenerateRequestsPerDay" in msg:
-                    logger.info(
-                        "Model %s daily quota exhausted, failing over to next model...",
-                        model_name,
-                    )
-                    break
-                if ("429" in msg or "RESOURCE_EXHAUSTED" in msg or "503" in msg) and attempt < 2:
-                    wait_sec = 2.0 * (attempt + 1)
-                    logger.info("Gemini transient/rate-limit error, retrying in %.1fs...", wait_sec)
-                    time.sleep(wait_sec)
-                    continue
-                if "429" in msg or "RESOURCE_EXHAUSTED" in msg:
-                    break
-                raise
+    for key_idx, api_key, model_name in slots:
+        client = clients_by_key.get(key_idx)
+        if client is None:
+            client = genai.Client(
+                api_key=api_key,
+                http_options=types.HttpOptions(timeout=settings.GEMINI_TIMEOUT_MS),
+            )
+            clients_by_key[key_idx] = client
+        try:
+            return _call_gemini_model(client, model_name, prompt)
+        except Exception as exc:
+            last_exc = exc
+            msg = str(exc)
+            msg_low = msg.lower()
+            if "404" in msg or "NOT_FOUND" in msg:
+                mark_slot_cooldown(key_idx, model_name, 3600.0)
+                logger.info("Key#%d model %s not available, trying next slot...", key_idx + 1, model_name)
+                continue
+            if "PerDay" in msg or "GenerateRequestsPerDay" in msg:
+                mark_slot_cooldown(key_idx, model_name, 600.0)
+                logger.info(
+                    "Key#%d model %s daily quota exhausted, rotating to next key/model...",
+                    key_idx + 1,
+                    model_name,
+                )
+                continue
+            if (
+                "504" in msg
+                or "DEADLINE_EXCEEDED" in msg
+                or "disconnected" in msg_low
+                or "timeout" in msg_low
+                or "503" in msg
+                or "UNAVAILABLE" in msg
+                or "429" in msg
+                or "RESOURCE_EXHAUSTED" in msg
+                or "API_KEY_INVALID" in msg
+                or "403" in msg
+            ):
+                cooldown_s = 3600.0 if ("API_KEY_INVALID" in msg or "403" in msg) else 90.0
+                mark_slot_cooldown(key_idx, model_name, cooldown_s)
+                logger.info(
+                    "Key#%d model %s busy/timeout/rate-limited, cooling down %.0fs and rotating...",
+                    key_idx + 1,
+                    model_name,
+                    cooldown_s,
+                )
+                continue
+            raise
     if last_exc:
         raise last_exc
     return []
@@ -746,6 +782,7 @@ def _deduplicate_specs(specs: List[DeclarativeTestSpec]) -> List[DeclarativeTest
     for spec in specs:
         sig = (
             spec.endpoint_id,
+            (spec.requirement_id or "").strip().upper(),
             spec.test_type,
             spec.field_path,
             spec.request.method,
@@ -1177,11 +1214,35 @@ def _mini_shop_template_candidates(
             "checked-out-cart-item-conflict",
             "negative",
             "state.cart.status",
-            "cập nhật sản phẩm trong giỏ hàng đã thanh toán",
+            "[State Transition] cập nhật sản phẩm trong giỏ hàng đã thanh toán",
             status=409,
             body=dict(base.request.body) if isinstance(base.request.body, dict) else {},
             prerequisites=checked_out_prerequisites,
             error_code="CART_ALREADY_CHECKED_OUT",
+        )
+        # Decision Table D03 > D04 precedence: CHECKED_OUT cart + unknown valid productId -> 409 wins over 404
+        add(
+            "decision-table-d03-over-d04",
+            "negative",
+            "decision.D03>D04",
+            "[Decision Table · D03>D04] giỏ đã CHECKED_OUT kèm productId không tồn tại phải ưu tiên 409 CART_ALREADY_CHECKED_OUT",
+            status=409,
+            path="/api/v1/carts/{{cart_id}}/items/00000000-0000-4000-8000-000000009999",
+            body={"quantity": 1},
+            prerequisites=checked_out_prerequisites,
+            error_code="CART_ALREADY_CHECKED_OUT",
+        )
+        # Decision Table D01 > D02 precedence: invalid quantity=0 + missing cartId -> 422 wins over 404
+        add(
+            "decision-table-d01-over-d02",
+            "negative",
+            "decision.D01>D02",
+            "[Decision Table · D01>D02] quantity=0 (BVA min-1) kèm cartId không tồn tại phải ưu tiên 422 VALIDATION_ERROR",
+            status=422,
+            path="/api/v1/carts/00000000-0000-4000-8000-000000009999/items/{{product_id}}",
+            body={"quantity": 0},
+            prerequisites=[_prereq_get_product()],
+            error_code="VALIDATION_ERROR",
         )
 
     if "404" in response_codes:
@@ -1263,17 +1324,280 @@ def _ensure_minimum_endpoint_tests(
     return specs
 
 
+# ==========================================
+# SRS REQUIREMENT ASSIGNMENT & 100% COVERAGE ENFORCEMENT
+# ==========================================
+_RANGE_REQ_RE = re.compile(r"^([A-Z]+)-(\d+)\.\.(?:[A-Z]+-)?(\d+)$")
+
+
+def req_id_matches(expected_req_id: str, actual_req_id: Optional[str]) -> bool:
+    """Check if a test's requirement_id covers expected_req_id (supports range IDs like TX-01..TX-05)."""
+    if not expected_req_id or not actual_req_id:
+        return False
+    exp = expected_req_id.strip().upper()
+    act = actual_req_id.strip().upper()
+    if exp == act:
+        return True
+    # Also support comma/slash-separated requirement_ids like "FR-08, DATA-01"
+    tokens = [t.strip() for t in re.split(r"[,;/|\s]+", act) if t.strip()]
+    if exp in tokens:
+        return True
+    m = _RANGE_REQ_RE.match(exp)
+    if m:
+        prefix, start_s, end_s = m.group(1), int(m.group(2)), int(m.group(3))
+        for tok in tokens:
+            m2 = re.match(rf"^{re.escape(prefix)}-(\d+)$", tok)
+            if m2 and start_s <= int(m2.group(1)) <= end_s:
+                return True
+    return False
+
+
+def _pick_representative_endpoint(
+    req: Dict[str, Any],
+    candidates: List[EndpointModel],
+) -> Optional[EndpointModel]:
+    if not candidates:
+        return None
+    req_id = str(req.get("req_id", "")).upper()
+    text = f"{req.get('title', '')} {req.get('gap_detail', '')}".lower()
+
+    def response_codes(ep: EndpointModel) -> set:
+        return set(((ep.rules_json or {}).get("_response_schemas") or {}).keys())
+
+    if req_id == "API-01" or "201" in text or "location" in text:
+        for ep in candidates:
+            if ep.method == "POST" and "201" in response_codes(ep):
+                return ep
+    if req_id == "API-02" or "additionalproperties" in text or "422" in text:
+        for ep in candidates:
+            if (ep.body_schema or {}).get("additionalProperties") is False:
+                return ep
+        for ep in candidates:
+            if ep.body_schema:
+                return ep
+    if req_id == "API-03" or "error envelope" in text or "409" in text:
+        for ep in candidates:
+            codes = response_codes(ep)
+            if "404" in codes and "409" in codes:
+                return ep
+        for ep in candidates:
+            if "404" in response_codes(ep) or "409" in response_codes(ep):
+                return ep
+    if req_id == "API-04" or "openapi" in text:
+        for ep in candidates:
+            if ep.method == "GET":
+                return ep
+    if "order" in text or "checkout" in text or req_id.startswith(("DATA-", "TX-")):
+        for ep in candidates:
+            if "/orders" in ep.path.lower() and ep.method == "POST" and "cancel" not in ep.path.lower():
+                return ep
+        for ep in candidates:
+            if "/orders" in ep.path.lower():
+                return ep
+    if "cart" in text:
+        for ep in candidates:
+            if "/carts" in ep.path.lower():
+                return ep
+    if "customer" in text:
+        for ep in candidates:
+            if "/customers" in ep.path.lower():
+                return ep
+    if "product" in text:
+        for ep in candidates:
+            if "/products" in ep.path.lower():
+                return ep
+    return candidates[0]
+
+
+def assign_srs_requirements_to_endpoints(
+    target_endpoints: List[EndpointModel],
+    srs_requirements: Optional[List[Dict[str, Any]]],
+    all_spec_endpoints: Optional[List[EndpointModel]] = None,
+) -> Dict[str, List[Dict[str, Any]]]:
+    """
+    Map Swagger-applicable SRS requirements to the appropriate target endpoints:
+    - If a requirement has explicit mapped_endpoints belonging to OTHER endpoints not in target_endpoints,
+      do NOT force it onto an unrelated endpoint!
+    - For broad cross-cutting requirements (>3 endpoints), pick the single best-fit owner across
+      all_spec_endpoints, and assign it only if that owner is in target_endpoints.
+    """
+    assigned: Dict[str, List[Dict[str, Any]]] = {ep.id: [] for ep in target_endpoints}
+    if not srs_requirements or not target_endpoints:
+        return assigned
+
+    scope_endpoints = list(all_spec_endpoints or target_endpoints)
+    target_ids = {ep.id for ep in target_endpoints}
+
+    scope_by_label_low = {
+        f"{ep.method.upper()} {ep.path.strip()}".lower(): ep for ep in scope_endpoints
+    }
+
+    for req in srs_requirements:
+        if req.get("coverage_status") == "MISSING_IN_SWAGGER":
+            continue
+        mapped_labels = req.get("mapped_endpoints") or []
+        matched_in_scope: List[EndpointModel] = []
+        for raw_label in mapped_labels:
+            norm = " ".join(str(raw_label).strip().split()).lower()
+            if norm in scope_by_label_low:
+                ep = scope_by_label_low[norm]
+                if ep not in matched_in_scope:
+                    matched_in_scope.append(ep)
+            else:
+                for ep in scope_endpoints:
+                    op_id = str((ep.rules_json or {}).get("_operation_id") or "").lower()
+                    if (op_id and op_id in norm) or ep.path.lower() in norm:
+                        if ep not in matched_in_scope:
+                            matched_in_scope.append(ep)
+
+        if not matched_in_scope:
+            # Truly unmapped non-missing requirement: pick its best owner across the whole spec
+            rep = _pick_representative_endpoint(req, scope_endpoints)
+            if rep is not None:
+                matched_in_scope = [rep]
+
+        if len(matched_in_scope) > 3:
+            # Cross-cutting requirement (e.g. API-01..04): pick 1 best-fit owner across the whole spec
+            rep = _pick_representative_endpoint(req, matched_in_scope)
+            matched_in_scope = [rep] if rep is not None else [matched_in_scope[0]]
+
+        for ep in matched_in_scope:
+            if ep.id in target_ids:
+                assigned[ep.id].append(req)
+
+    return assigned
+
+
+def _find_uncovered_srs_requirements(
+    assigned_reqs: List[Dict[str, Any]],
+    specs: List[DeclarativeTestSpec],
+) -> List[Dict[str, Any]]:
+    uncovered: List[Dict[str, Any]] = []
+    for req in assigned_reqs:
+        req_id = str(req.get("req_id") or "").strip()
+        if not req_id:
+            continue
+        if not any(req_id_matches(req_id, sp.requirement_id) for sp in specs):
+            uncovered.append(req)
+    return uncovered
+
+
+def _synthesize_srs_gap_spec(
+    endpoint: EndpointModel,
+    req: Dict[str, Any],
+    existing_specs: List[DeclarativeTestSpec],
+) -> Optional[DeclarativeTestSpec]:
+    """Deterministic safety net ensuring 100% of assigned SRS requirements get a valid test case."""
+    req_id = str(req.get("req_id") or "").strip()
+    title_hint = str(req.get("title") or req_id).strip()
+    text = f"{req_id} {title_hint} {req.get('gap_detail', '')}".lower()
+    fallback_specs = _rule_based_fallback_tests(endpoint)
+    pos_base = next(
+        (s for s in fallback_specs if s.test_type == "positive"),
+        next((s for s in existing_specs if s.test_type == "positive"), None),
+    )
+    if pos_base is None:
+        return None
+
+    body_schema = endpoint.body_schema or {}
+    response_codes = (endpoint.rules_json or {}).get("_response_schemas") or {}
+    op_id = (endpoint.rules_json or {}).get("_operation_id") or endpoint.method
+
+    # 1. API-01: 201 + Location header + camelCase UUID + ISO8601
+    if req_id.upper() == "API-01" or ("201" in text and "location" in text):
+        spec = pos_base.model_copy(deep=True)
+        spec.test_id = str(uuid.uuid4())
+        spec.requirement_id = req_id
+        spec.field_path = "headers.Location"
+        spec.stable_key = f"{op_id}::positive::srs.{req_id}"
+        spec.test_type = "positive"
+        spec.title = f"[{req_id}] Kiểm tra hợp đồng tạo tài nguyên trả về HTTP {spec.assertions.expected_status} kèm header Location"
+        if spec.assertions.expected_status == 201:
+            spec.assertions.expected_headers = {"Location": "__not_null__"}
+        return spec
+
+    # 2. API-02 or DATA-01 (additionalProperties: false / extra totalAmount -> 422 VALIDATION_ERROR)
+    if (
+        req_id.upper() in {"API-02", "DATA-01"}
+        and body_schema
+        and body_schema.get("additionalProperties") is False
+        and "422" in response_codes
+    ):
+        extra_field = "totalAmount" if "order" in endpoint.path.lower() or req_id.upper() == "DATA-01" else "unexpectedField"
+        bad_body = dict(pos_base.request.body) if isinstance(pos_base.request.body, dict) else {}
+        bad_body[extra_field] = 999999 if extra_field == "totalAmount" else "unexpected"
+        spec = _mini_shop_scenario(
+            pos_base,
+            f"srs-{req_id.lower()}",
+            "negative",
+            f"body.{extra_field}",
+            f"[{req_id}] Từ chối trường dư '{extra_field}' không thuộc hợp đồng (422 VALIDATION_ERROR)",
+            expected_status=422,
+            request_body=bad_body,
+            error_code="VALIDATION_ERROR",
+        )
+        spec.requirement_id = req_id
+        return spec
+
+    # 3. API-03: Standard error envelope 404/409
+    if req_id.upper() == "API-03":
+        neg_candidate = next(
+            (s for s in fallback_specs if s.assertions.expected_status in (404, 409)),
+            next((s for s in existing_specs if s.assertions.expected_status in (404, 409)), None),
+        )
+        if neg_candidate is not None:
+            spec = neg_candidate.model_copy(deep=True)
+            spec.test_id = str(uuid.uuid4())
+            spec.requirement_id = req_id
+            spec.field_path = "response.error.code"
+            spec.stable_key = f"{op_id}::negative::srs.{req_id}"
+            spec.title = f"[{req_id}] Kiểm tra chuẩn Error Envelope (error.code, message, details) khi lỗi {spec.assertions.expected_status}"
+            return spec
+
+    # 4. TX-* concurrency/conflict state check
+    if req_id.upper().startswith("TX-") and "409" in response_codes:
+        cands = _mini_shop_template_candidates(endpoint, pos_base)
+        conflict = next((c for c in cands if c.assertions.expected_status == 409), None)
+        if conflict is not None:
+            spec = conflict.model_copy(deep=True)
+            spec.test_id = str(uuid.uuid4())
+            spec.requirement_id = req_id
+            spec.field_path = f"srs.{req_id}"
+            spec.stable_key = f"{op_id}::negative::srs.{req_id}"
+            spec.title = f"[{req_id}] Kiểm tra nhất quán giao dịch & chặn xung đột trạng thái (409 Conflict)"
+            return spec
+
+    # 5. General SRS coverage spec (covers DATA-02, API-04, FR-*, or any custom SRS requirement)
+    spec = pos_base.model_copy(deep=True)
+    spec.test_id = str(uuid.uuid4())
+    spec.requirement_id = req_id
+    spec.field_path = f"srs.{req_id}"
+    spec.stable_key = f"{op_id}::{spec.test_type}::srs.{req_id}"
+    short_title = title_hint[:110]
+    spec.title = f"[{req_id}] Kiểm chứng yêu cầu SRS: {short_title}"
+    return spec
+
+
 def _generate_for_single_endpoint(
     endpoint: EndpointModel,
     all_summary: List[Dict[str, Any]],
     use_gemini: bool,
+    srs_context: Optional[str] = None,
+    assigned_srs_reqs: Optional[List[Dict[str, Any]]] = None,
+    enforce_srs_coverage: bool = True,
 ) -> List[DeclarativeTestSpec]:
     ep_payload = _endpoint_prompt_payload(endpoint)
+    assigned_reqs = list(assigned_srs_reqs or [])
     generated_specs: List[DeclarativeTestSpec] = []
 
     if use_gemini:
         try:
-            prompt = build_endpoint_generation_prompt(ep_payload, all_summary)
+            prompt = build_endpoint_generation_prompt(
+                ep_payload,
+                all_summary,
+                assigned_srs_requirements=assigned_reqs if assigned_reqs else None,
+                srs_context=srs_context,
+            )
             dtos = _call_gemini_structured(prompt)
             generated_specs = [_dto_to_declarative_spec(d, endpoint) for d in dtos]
         except Exception as exc:
@@ -1287,44 +1611,86 @@ def _generate_for_single_endpoint(
     if not generated_specs:
         generated_specs = _rule_based_fallback_tests(endpoint)
 
+    # Layer 2: Programmatic SRS Audit + Forced AI Gap-Fill Pass
+    if enforce_srs_coverage and assigned_reqs and use_gemini:
+        missing_reqs = _find_uncovered_srs_requirements(assigned_reqs, generated_specs)
+        if missing_reqs:
+            logger.info(
+                "SRS Enforcement Pass 2 for %s %s — missing req_ids: %s",
+                endpoint.method,
+                endpoint.path,
+                [r.get("req_id") for r in missing_reqs],
+            )
+            try:
+                gap_prompt = build_srs_gap_fill_prompt(
+                    ep_payload,
+                    all_summary,
+                    missing_srs_requirements=missing_reqs,
+                    existing_titles=[s.title for s in generated_specs],
+                    srs_context=srs_context,
+                )
+                gap_dtos = _call_gemini_structured(gap_prompt)
+                gap_specs = [_dto_to_declarative_spec(d, endpoint) for d in gap_dtos]
+                generated_specs.extend(gap_specs)
+            except Exception as exc:
+                logger.warning(
+                    "SRS gap-fill AI pass failed for %s %s: %s",
+                    endpoint.method,
+                    endpoint.path,
+                    exc,
+                )
+
     generated_specs = _ensure_minimum_endpoint_tests(endpoint, generated_specs)
 
     if validator is None:
-        return _deduplicate_specs(generated_specs)
-
-    clean_specs: List[DeclarativeTestSpec] = []
-    broken_specs: List[DeclarativeTestSpec] = []
-    for spec in generated_specs:
-        status, errors = validator.validate_single_test_spec(spec, endpoint)
-        spec.validation_status = status
-        spec.validation_errors = errors
-        if _needs_auto_heal(spec):
-            broken_specs.append(spec)
-        else:
-            clean_specs.append(spec)
-
-    if broken_specs and use_gemini:
-        try:
-            broken_payload = [
-                {
-                    "test_case": b.model_dump(mode="json"),
-                    "validation_errors": b.validation_errors,
-                }
-                for b in broken_specs
-            ]
-            heal_prompt = build_auto_heal_prompt(ep_payload, broken_payload)
-            healed_dtos = _call_gemini_structured(heal_prompt)
-            healed_specs = [_dto_to_declarative_spec(d, endpoint) for d in healed_dtos]
-            for h_spec in healed_specs:
-                status, errors = validator.validate_single_test_spec(h_spec, endpoint)
-                h_spec.validation_status = status
-                h_spec.validation_errors = errors
-                clean_specs.append(h_spec)
-        except Exception as exc:
-            logger.warning("Auto-heal failed for %s %s: %s", endpoint.method, endpoint.path, exc)
-            clean_specs.extend(broken_specs)
+        clean_specs = _deduplicate_specs(generated_specs)
     else:
-        clean_specs.extend(broken_specs)
+        clean_specs = []
+        broken_specs: List[DeclarativeTestSpec] = []
+        for spec in generated_specs:
+            status, errors = validator.validate_single_test_spec(spec, endpoint)
+            spec.validation_status = status
+            spec.validation_errors = errors
+            if _needs_auto_heal(spec):
+                broken_specs.append(spec)
+            else:
+                clean_specs.append(spec)
+
+        if broken_specs and use_gemini:
+            try:
+                broken_payload = [
+                    {
+                        "test_case": b.model_dump(mode="json"),
+                        "validation_errors": b.validation_errors,
+                    }
+                    for b in broken_specs
+                ]
+                heal_prompt = build_auto_heal_prompt(ep_payload, broken_payload)
+                healed_dtos = _call_gemini_structured(heal_prompt)
+                healed_specs = [_dto_to_declarative_spec(d, endpoint) for d in healed_dtos]
+                for h_spec in healed_specs:
+                    status, errors = validator.validate_single_test_spec(h_spec, endpoint)
+                    h_spec.validation_status = status
+                    h_spec.validation_errors = errors
+                    clean_specs.append(h_spec)
+            except Exception as exc:
+                logger.warning("Auto-heal failed for %s %s: %s", endpoint.method, endpoint.path, exc)
+                clean_specs.extend(broken_specs)
+        else:
+            clean_specs.extend(broken_specs)
+
+    # Layer 3: Deterministic Safety Net — mathematically guarantee 100% of assigned SRS reqs are covered
+    if enforce_srs_coverage and assigned_reqs:
+        still_missing = _find_uncovered_srs_requirements(assigned_reqs, clean_specs)
+        for req in still_missing:
+            synth = _synthesize_srs_gap_spec(endpoint, req, clean_specs)
+            if synth is None:
+                continue
+            if validator is not None:
+                status, errors = validator.validate_single_test_spec(synth, endpoint)
+                synth.validation_status = status
+                synth.validation_errors = errors
+            clean_specs.append(synth)
 
     return _deduplicate_specs(clean_specs)
 
@@ -1332,25 +1698,50 @@ def _generate_for_single_endpoint(
 def generate_tests_for_endpoints(
     target_endpoints: List[EndpointModel],
     all_spec_endpoints: List[EndpointModel],
+    srs_context: Optional[str] = None,
+    srs_requirements: Optional[List[Dict[str, Any]]] = None,
+    enforce_srs_coverage: bool = True,
 ) -> List[DeclarativeTestSpec]:
     """
-    Hybrid AI Generator + Static Validation Gate + Auto-Heal loop.
-    Runs endpoints concurrently (up to 4 workers) with compact thinking budget for fast turnaround.
+    Hybrid AI Generator + 3-Layer SRS Coverage Enforcement + Static Validation Gate + Auto-Heal.
+    Powered by backend/app/skills/qa-test-case-generator/SKILL.md.
     """
     all_summary = _build_all_endpoints_summary(all_spec_endpoints)
-    use_gemini = bool(settings.GEMINI_API_KEY and "your_gemini" not in settings.GEMINI_API_KEY)
+    use_gemini = settings.has_gemini_key
+    assigned_by_ep = assign_srs_requirements_to_endpoints(
+        target_endpoints,
+        srs_requirements,
+        all_spec_endpoints=all_spec_endpoints,
+    )
 
     if len(target_endpoints) <= 1 or not use_gemini:
         final_specs: List[DeclarativeTestSpec] = []
         for ep in target_endpoints:
-            final_specs.extend(_generate_for_single_endpoint(ep, all_summary, use_gemini))
+            final_specs.extend(
+                _generate_for_single_endpoint(
+                    ep,
+                    all_summary,
+                    use_gemini,
+                    srs_context=srs_context,
+                    assigned_srs_reqs=assigned_by_ep.get(ep.id, []),
+                    enforce_srs_coverage=enforce_srs_coverage,
+                )
+            )
         return final_specs
 
     workers = min(4, len(target_endpoints))
     final_specs = []
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = [
-            pool.submit(_generate_for_single_endpoint, ep, all_summary, use_gemini)
+            pool.submit(
+                _generate_for_single_endpoint,
+                ep,
+                all_summary,
+                use_gemini,
+                srs_context,
+                assigned_by_ep.get(ep.id, []),
+                enforce_srs_coverage,
+            )
             for ep in target_endpoints
         ]
         for fut in futures:

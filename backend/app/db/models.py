@@ -27,6 +27,22 @@ class SwaggerSpecModel(Base):
     endpoints = relationship(
         "EndpointModel", back_populates="spec", cascade="all, delete-orphan"
     )
+    srs_analyses = relationship(
+        "SrsAnalysisModel", back_populates="spec", cascade="all, delete-orphan"
+    )
+
+
+class SrsAnalysisModel(Base):
+    __tablename__ = "srs_analyses"
+
+    id = Column(String(36), primary_key=True, default=generate_uuid)
+    spec_id = Column(String(36), ForeignKey("swagger_specs.id"), nullable=False, index=True)
+    srs_name = Column(String(255), default="SRS v1.0", nullable=False)
+    srs_content = Column(Text, nullable=False)
+    mapping_json = Column(JSON, nullable=False)
+    created_at = Column(DateTime(timezone=True), default=utc_now)
+
+    spec = relationship("SwaggerSpecModel", back_populates="srs_analyses")
 
 
 class EndpointModel(Base):

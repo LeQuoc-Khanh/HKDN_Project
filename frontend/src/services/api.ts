@@ -1,10 +1,14 @@
 import type {
+  AiSkillInfo,
   DeclarativeTestSpec,
   EndpointSpec,
   RunBatchSummary,
   RunExecuteResponse,
+  SrsMappingResponse,
+  SrsTestCoverageResponse,
   SwaggerImportResponse,
   SwaggerSpecSummary,
+  TestReviewResponse,
 } from "../types/contracts";
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || "";
@@ -35,6 +39,20 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
 export const api = {
   checkHealth: () => request<{ status: string; service: string }>("/health"),
 
+  listSkills: () => request<{ skills: AiSkillInfo[] }>("/api/skills"),
+
+  getSrsSample: () =>
+    request<{ srs_name: string; srs_content: string }>("/api/swagger/srs-sample"),
+
+  parseSrsFile: (payload: { filename: string; content_base64: string }) =>
+    request<{ srs_name: string; srs_content: string; char_count: number }>(
+      "/api/swagger/parse-srs-file",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    ),
+
   listSpecs: () => request<SwaggerSpecSummary[]>("/api/swagger/specs"),
 
   importSwagger: (payload: {
@@ -50,10 +68,82 @@ export const api = {
   getSpecEndpoints: (specId: string) =>
     request<EndpointSpec[]>(`/api/swagger/${specId}/endpoints`),
 
-  generateTests: (specId: string, endpointIds: string[]) =>
+  getSrsMapping: (specId: string) =>
+    request<SrsMappingResponse | null>(`/api/swagger/${specId}/srs-mapping`),
+
+  getSrsCoverage: (specId: string) =>
+    request<SrsTestCoverageResponse | null>(`/api/swagger/${specId}/srs-coverage`),
+
+  analyzeSrsMapping: (
+    specId: string,
+    payload: { srs_name: string; srs_content: string }
+  ) =>
+    request<SrsMappingResponse>(`/api/swagger/${specId}/srs-mapping`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  reviewTests: (specId: string, testCaseIds: string[]) =>
+    request<TestReviewResponse>("/api/tests/review", {
+      method: "POST",
+      body: JSON.stringify({ spec_id: specId, test_case_ids: testCaseIds }),
+    }),
+
+  exportPlaywright: async (payload: {
+    spec_id: string;
+    test_case_ids: string[];
+    target_base_url?: string;
+  }) => {
+    const res = await fetch(`${API_BASE}/api/tests/export/playwright`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      let detail = `HTTP ${res.status}`;
+      try {
+        const errBody = await res.json();
+        detail = errBody.detail || JSON.stringify(errBody);
+      } catch {
+        detail = (await res.text()) || detail;
+      }
+      throw new Error(detail);
+    }
+    const disposition = res.headers.get("Content-Disposition") || "";
+    const match = disposition.match(/filename="?([^"]+)"?/i);
+    const filename = match?.[1] || "api_tests.spec.ts";
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    return { filename };
+  },
+
+  generateTests: (
+    specId: string,
+    endpointIds: string[],
+    options?: {
+      srs_content?: string;
+      srs_name?: string;
+      enforce_srs_coverage?: boolean;
+      replace_existing?: boolean;
+    }
+  ) =>
     request<DeclarativeTestSpec[]>("/api/tests/generate", {
       method: "POST",
-      body: JSON.stringify({ spec_id: specId, endpoint_ids: endpointIds }),
+      body: JSON.stringify({
+        spec_id: specId,
+        endpoint_ids: endpointIds,
+        replace_existing: options?.replace_existing ?? true,
+        srs_content: options?.srs_content,
+        srs_name: options?.srs_name,
+        enforce_srs_coverage: options?.enforce_srs_coverage ?? true,
+      }),
     }),
 
   validateTests: (testCaseIds: string[]) =>

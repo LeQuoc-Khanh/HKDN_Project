@@ -4,6 +4,7 @@ from sqlalchemy.orm import Session
 from app.db.models import (
     EndpointModel,
     RunLogModel,
+    SrsAnalysisModel,
     SwaggerSpecModel,
     TestCaseModel,
 )
@@ -131,6 +132,34 @@ def list_swagger_specs(db: Session) -> List[SwaggerSpecModel]:
         db.query(SwaggerSpecModel)
         .order_by(SwaggerSpecModel.created_at.desc())
         .all()
+    )
+
+
+def save_srs_analysis(
+    db: Session,
+    spec_id: str,
+    srs_name: str,
+    srs_content: str,
+    mapping_json: Dict[str, Any],
+) -> SrsAnalysisModel:
+    row = SrsAnalysisModel(
+        spec_id=spec_id,
+        srs_name=srs_name,
+        srs_content=srs_content,
+        mapping_json=mapping_json,
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return row
+
+
+def get_latest_srs_analysis(db: Session, spec_id: str) -> Optional[SrsAnalysisModel]:
+    return (
+        db.query(SrsAnalysisModel)
+        .filter(SrsAnalysisModel.spec_id == spec_id)
+        .order_by(SrsAnalysisModel.created_at.desc())
+        .first()
     )
 
 

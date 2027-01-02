@@ -149,3 +149,83 @@ export interface RunBatchSummary {
   errors: number;
   executed_at: string;
 }
+
+export type SrsCoverageStatus = "COVERED" | "PARTIAL" | "MISSING_IN_SWAGGER";
+
+export interface SrsRequirementMappingItem {
+  req_id: string;
+  title: string;
+  category: string;
+  coverage_status: SrsCoverageStatus;
+  mapped_endpoints: string[];
+  gap_detail: string;
+  recommended_tests: string[];
+}
+
+export interface SrsMappingSummary {
+  total_requirements: number;
+  covered: number;
+  partial: number;
+  missing_in_swagger: number;
+  srs_coverage_pct: number;
+}
+
+export interface SrsMappingResponse {
+  analysis_id: string;
+  spec_id: string;
+  srs_name: string;
+  skill_used: string;
+  summary: SrsMappingSummary;
+  items: SrsRequirementMappingItem[];
+  srs_content: string;
+}
+
+export type ReviewVerdict = "APPROVED" | "NEEDS_REVISION" | "REJECTED";
+
+export interface TestCaseReviewItem {
+  test_id: string;
+  verdict: ReviewVerdict;
+  quality_score: number;
+  issues: string[];
+  suggestions: string[];
+}
+
+export interface TestReviewResponse {
+  skill_used: string;
+  average_score: number;
+  approved: number;
+  needs_revision: number;
+  rejected: number;
+  suite_gaps: string[];
+  items: TestCaseReviewItem[];
+}
+
+export interface AiSkillInfo {
+  name: string;
+  role: string;
+  description: string;
+  file: string;
+}
+
+export interface SrsTestCoverageItem {
+  req_id: string;
+  title: string;
+  category: string;
+  swagger_status: SrsCoverageStatus;
+  mapped_endpoints: string[];
+  test_count: number;
+  test_ids: string[];
+  covered_by_tests: boolean;
+}
+
+export interface SrsTestCoverageResponse {
+  spec_id: string;
+  srs_name: string;
+  total_requirements: number;
+  applicable_requirements: number;
+  missing_in_swagger: number;
+  covered_requirements: number;
+  uncovered_req_ids: string[];
+  srs_test_coverage_pct: number;
+  items: SrsTestCoverageItem[];
+}

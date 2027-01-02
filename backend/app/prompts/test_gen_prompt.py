@@ -1,5 +1,5 @@
 import json
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 SYSTEM_INSTRUCTION = """You are a QA Test Case Generator working as a senior QA Automation Architect. Generate portable Declarative API Test Specs (JSON) — NEVER executable Python/JS code.
 The test suite MUST survive backend version upgrades (V1 -> V2) with an isolated database and NO shared seeded fixtures.
@@ -20,19 +20,16 @@ Follow these strict rules:
    - Every {{var}} referenced in a prerequisite, main request, expected_body_fields, business_check, or teardown MUST be either built-in ({{timestamp}}, {{uuid}}, {{unique_email}}) or extracted by an earlier prerequisite step's `extract_json` (or `extract_vars_json` for business_check/teardown).
    - Double-check exact variable spelling (e.g., if prerequisite extracts "customer_id", use "{{customer_id}}", NEVER "{{customerId}}").
 
-3. TEST COVERAGE & SRS ASSERTIONS:
-   - Generate 10 to 12 distinct, high-value test cases for every target endpoint.
-     * Include at least 1 "positive" test (happy path, 2xx status).
-     * Include a separate "boundary" test for each applicable bound (minimum/maximum, minLength/maxLength, enum edge values); keep each payload valid unless the API explicitly documents boundary rejection.
-     * Include a separate "negative" test for each required field where omission is meaningful, plus useful invalid type/format and documented 404/409 scenarios when supported by the endpoint contract.
-     * Avoid duplicate requests/scenarios. Vary one rule at a time so each case clearly identifies its target field in field_path.
-     * For MiniShop GET-by-ID operations, include distinct malformed UUID shapes, a valid-but-nonexistent UUID, and valid resources set up with different boundary data. For stateful cart/order operations, cover empty, populated, boundary-quantity, and documented conflict states.
+3. TEST COVERAGE, ISTQB DESIGN TECHNIQUES & SRS ASSERTIONS:
+   - Generate 12 to 18 distinct, high-value test cases for every target endpoint by systematically applying ALL ISTQB black-box test design techniques stated in the SRS, and prefix each `title` with its technique tag (`[EP]`, `[BVA]`, `[Decision Table]`, `[State Transition]`):
+     * **EP (Equivalence Partitioning):** Cover every valid and invalid equivalence class (e.g., existing UUID / valid unknown UUID / malformed UUID; omitted / matching / non-matching / invalid SKU; new email / duplicate after lowercase trim / invalid email; valid integer / float / string / boolean / null / omitted required field; extra undeclared field for `additionalProperties: false`).
+     * **BVA (Three-Value Boundary Value Analysis):** For EVERY numeric (`minimum`/`maximum`) and string-length (`minLength`/`maxLength`) rule, test around the exact bounds `{min-1, min, min+1, max-1, max, max+1}` (e.g., `quantity`: `0, 1, 2, 98, 99, 100`; `name` after trim: `0, 1, 2, 99, 100, 101`; `sku`: `0, 1, 2, 39, 40, 41`; `email`: `253, 254, 255`). Use `test_type="boundary"` for in-range edge values (e.g. min, min+1, max-1, max) and `test_type="negative"` (expecting 422) for out-of-range off-by-one values (min-1, max+1) so Static Validation Gate passes cleanly!
+     * **Decision Table Testing (Error Precedence & Multi-Condition Combinations):** Cover every applicable rule in the SRS Decision Table (e.g., D01–D10) AND multi-error combinations where 2+ conditions fail simultaneously (e.g., `CHECKED_OUT` cart + nonexistent `productId` -> D03 `409 CART_ALREADY_CHECKED_OUT` takes precedence over D04 `404`; invalid input/malformed UUID + nonexistent cart -> D01 `422 VALIDATION_ERROR` takes precedence over D02 `404`).
+     * **State Transition Testing:** Cover both valid transitions (`None -> OPEN -> CHECKED_OUT/PLACED -> CANCELLED`) and rejected transitions (`PUT` on `CHECKED_OUT`, checkout empty cart, double checkout, double cancel). For rejected transitions, attach `business_check` (`GET`) to confirm persisted entity status/data was NOT corrupted!
+     * Avoid duplicate requests/scenarios. Clearly identify the tested rule/condition in `field_path`.
    - For HTTP 201 resource creation tests, set expected_headers_json to '{"Location": "__not_null__"}'.
    - For 4xx negative tests, assert error.code via expected_body_fields_json when known (e.g., '{"error.code": "VALIDATION_ERROR"}', '{"error.code": "CART_EMPTY"}', '{"error.code": "CART_ALREADY_CHECKED_OUT"}', '{"error.code": "ORDER_ALREADY_CANCELLED"}', '{"error.code": "EMAIL_ALREADY_EXISTS"}', '{"error.code": "PRODUCT_NOT_FOUND"}', '{"error.code": "CUSTOMER_NOT_FOUND"}', '{"error.code": "CART_NOT_FOUND"}', '{"error.code": "ORDER_NOT_FOUND"}').
-   - Set requirement_id accurately using the operation mapping when matching MiniShop SRS:
-     * listProducts -> "FR-01", getProduct -> "FR-02", createCustomer -> "FR-03", getCustomer -> "FR-04",
-       createCart -> "FR-05", getCart -> "FR-06", setCartItem -> "FR-07", createOrder -> "FR-08",
-       getOrder -> "FR-09", cancelOrder -> "FR-10" (or "D01".."D10" for specific decision-table conflict/precedence rules).
+   - Set requirement_id accurately using the SRS requirement IDs assigned in the checklist (e.g., FR-01..FR-10, D01..D10, API-01..API-04, DATA-01..DATA-03, TX-01..TX-05, SCN-01..SCN-03).
 
 4. TEARDOWN:
    - Only use teardown endpoints that ACTUALLY exist in the API spec (for example, POST /api/v1/orders/{{order_id}}/cancel for newly created orders; set teardown to null if no delete/cancel endpoint exists for that resource).
@@ -44,22 +41,100 @@ Follow these strict rules:
 """
 
 
+def _prepare_srs_context_for_prompt(srs_context: str, max_chars: int = 32000) -> str:
+    """Keep the full SRS including Test Design (EP/BVA/Decision Table/State Transition) sections."""
+    text = srs_context.strip()
+    if len(text) <= max_chars:
+        return text
+    # If an unusually large SRS exceeds max_chars, keep head (requirements/tables) + tail (Section 7 test design)
+    head_len = int(max_chars * 0.65)
+    tail_len = max_chars - head_len
+    return text[:head_len] + "\n\n...[truncated middle]...\n\n" + text[-tail_len:]
+
+
 def build_endpoint_generation_prompt(
     endpoint_info: Dict[str, Any],
     all_endpoints_summary: List[Dict[str, Any]],
+    assigned_srs_requirements: Optional[List[Dict[str, Any]]] = None,
+    srs_context: Optional[str] = None,
 ) -> str:
-    return (
-        "Generate portable, self-provisioning declarative API test cases for the TARGET ENDPOINT below.\n\n"
+    sections: List[str] = [
+        "Generate portable, self-provisioning declarative API test cases for the TARGET ENDPOINT below.\n",
         "=== ALL ENDPOINTS IN THIS API (for prerequisites & teardown awareness) ===\n"
-        f"{json.dumps(all_endpoints_summary, ensure_ascii=False, indent=2)}\n\n"
-        "=== TARGET ENDPOINT ===\n"
-        f"{json.dumps(endpoint_info, ensure_ascii=False, indent=2)}\n\n"
-        "Return 10 to 12 distinct test cases for this endpoint, "
-        "covering positive, per-field boundary, and per-required-field negative scenarios. "
-        "Do not invent constraints or duplicate scenarios; vary one rule at a time and set field_path to the rule under test. "
+        f"{json.dumps(all_endpoints_summary, ensure_ascii=False, indent=2)}\n",
+        "=== TARGET ENDPOINT (Developer Swagger/OpenAPI Output) ===\n"
+        f"{json.dumps(endpoint_info, ensure_ascii=False, indent=2)}\n",
+    ]
+
+    if assigned_srs_requirements:
+        req_ids = [r.get("req_id", "") for r in assigned_srs_requirements if r.get("req_id")]
+        sections.append(
+            "=== MANDATORY SRS REQUIREMENT CHECKLIST ASSIGNED TO THIS ENDPOINT ===\n"
+            f"{json.dumps(assigned_srs_requirements, ensure_ascii=False, indent=2)}\n"
+            "HARD COVERAGE REQUIREMENT (NON-NEGOTIABLE):\n"
+            f"- You MUST generate at least 1 valid, executable test case for EVERY SINGLE req_id in: {json.dumps(req_ids, ensure_ascii=False)}.\n"
+            "- Set each test case's `requirement_id` field to the EXACT matching `req_id` from the checklist above.\n"
+            "- Explicitly test every business rule, normalization (trim/case), calculated total, snapshot, Location header, error precedence (D01-D10), and error.code described in the SRS.\n"
+            "- Zero checklist items may be omitted.\n"
+        )
+
+    sections.append(
+        "=== MANDATORY ISTQB TEST DESIGN TECHNIQUES (FROM SRS) ===\n"
+        "You MUST apply all applicable techniques explicitly described in the SRS and label each title with its tag:\n"
+        "1. [EP] Equivalence Partitioning: valid classes AND invalid classes (missing fields, wrong types: float/string/bool/null, malformed UUID, unknown valid UUID, extra undeclared field).\n"
+        "2. [BVA] Three-Value Boundary Value Analysis: test {min-1, min, min+1, max-1, max, max+1} for every numeric range and string length limit (after trimming/normalization).\n"
+        "3. [Decision Table] Decision Table & Error Precedence: test every applicable decision rule (e.g., D01-D10) AND multi-error combinations (e.g., checked-out cart + missing product -> 409 wins over 404; invalid input + missing cart -> 422 wins over 404).\n"
+        "4. [State Transition] State Transition & Persistence: test valid and invalid state transitions; after a rejected operation (409/422), add `business_check` (GET) to verify persisted state stayed intact.\n"
+    )
+
+    if srs_context:
+        sections.append(
+            "=== FULL SRS / BUSINESS REQUIREMENTS DOCUMENT ===\n"
+            f"{_prepare_srs_context_for_prompt(srs_context, max_chars=32000)}\n"
+        )
+
+    sections.append(
+        "Return 12 to 18 distinct test cases for this endpoint, "
+        "systematically covering EP, 3-value BVA, Decision Table (including multi-error precedence), State Transition, AND 100% of the assigned SRS requirements above. "
+        "Do not invent constraints or duplicate scenarios; vary one rule or decision-table combination at a time and set field_path to the rule under test. "
         "Remember: NEVER hardcode seeded customer/cart/order fixture UUIDs; ALWAYS self-create prerequisites "
         "and verify every {{var}} is extracted before use with identical spelling."
     )
+    return "\n".join(sections)
+
+
+def build_srs_gap_fill_prompt(
+    endpoint_info: Dict[str, Any],
+    all_endpoints_summary: List[Dict[str, Any]],
+    missing_srs_requirements: List[Dict[str, Any]],
+    existing_titles: List[str],
+    srs_context: Optional[str] = None,
+) -> str:
+    missing_ids = [r.get("req_id", "") for r in missing_srs_requirements if r.get("req_id")]
+    parts = [
+        "SRS COVERAGE AUDIT FAILED — MANDATORY GAP-FILL PASS.\n"
+        "The initial test generation missed the following SRS requirements assigned to this endpoint.\n"
+        f"YOU MUST generate at least 1 valid, schema-compliant, self-provisioning test case for EACH missing req_id: {json.dumps(missing_ids, ensure_ascii=False)}.\n"
+        "Apply the SRS test design techniques ([EP], [BVA], [Decision Table], [State Transition]) and set `requirement_id` to the EXACT `req_id` from the missing list below.\n",
+        "=== MISSING SRS REQUIREMENTS TO COVER NOW ===\n"
+        f"{json.dumps(missing_srs_requirements, ensure_ascii=False, indent=2)}\n",
+        "=== TARGET ENDPOINT SCHEMA ===\n"
+        f"{json.dumps(endpoint_info, ensure_ascii=False, indent=2)}\n",
+        "=== ALL ENDPOINTS IN THIS API (for prerequisites/teardown) ===\n"
+        f"{json.dumps(all_endpoints_summary, ensure_ascii=False, indent=2)}\n",
+        "=== ALREADY GENERATED TITLES (do NOT duplicate) ===\n"
+        f"{json.dumps(existing_titles[:25], ensure_ascii=False, indent=2)}\n",
+    ]
+    if srs_context:
+        parts.append(
+            "=== FULL SRS REFERENCE ===\n"
+            f"{_prepare_srs_context_for_prompt(srs_context, max_chars=28000)}\n"
+        )
+    parts.append(
+        "Return ONLY the new gap-fill test cases covering the missing SRS requirements above, "
+        "prefixed with [EP]/[BVA]/[Decision Table]/[State Transition], with full Vietnamese UTF-8 diacritics in `title`, valid Swagger schema compliance, and exact `requirement_id`."
+    )
+    return "\n".join(parts)
 
 
 def build_auto_heal_prompt(

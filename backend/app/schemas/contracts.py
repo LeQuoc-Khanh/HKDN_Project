@@ -172,6 +172,15 @@ class TestGenerateRequest(BaseModel):
     spec_id: str
     endpoint_ids: List[str] = Field(default_factory=list)
     replace_existing: bool = True
+    srs_content: Optional[str] = Field(
+        default=None,
+        description="Nội dung SRS truyền trực tiếp (nếu có sẽ tự động map SRS ↔ Swagger trước khi sinh test)",
+    )
+    srs_name: Optional[str] = Field(default=None)
+    enforce_srs_coverage: bool = Field(
+        default=True,
+        description="Ép AI sinh đủ test case cover 100% các yêu cầu SRS khớp Swagger (kèm vòng audit & bù gap)",
+    )
 
 
 class TestBulkDeleteRequest(BaseModel):
@@ -203,3 +212,108 @@ class RunExecuteResponse(BaseModel):
     run_batch_id: str
     summary: RunSummary
     results: List[ExecutionResult]
+
+
+# ==========================================
+# 5. SRS MAPPING, QA SENIOR REVIEW & PLAYWRIGHT EXPORT
+# ==========================================
+SrsCoverageStatus = Literal["COVERED", "PARTIAL", "MISSING_IN_SWAGGER"]
+
+
+class SrsMappingRequest(BaseModel):
+    srs_name: Optional[str] = "SRS v1.0"
+    srs_content: str = Field(..., min_length=10, description="Nội dung SRS / Requirements dạng text hoặc Markdown")
+
+
+class SrsFileParseRequest(BaseModel):
+    filename: str
+    content_base64: str
+
+
+class SrsFileParseResponse(BaseModel):
+    srs_name: str
+    srs_content: str
+    char_count: int
+
+
+class SrsRequirementMappingItem(BaseModel):
+    req_id: str
+    title: str
+    category: str = "FUNCTIONAL"
+    coverage_status: SrsCoverageStatus
+    mapped_endpoints: List[str] = Field(default_factory=list)
+    gap_detail: str = ""
+    recommended_tests: List[str] = Field(default_factory=list)
+
+
+class SrsMappingSummary(BaseModel):
+    total_requirements: int
+    covered: int
+    partial: int
+    missing_in_swagger: int
+    srs_coverage_pct: float
+
+
+class SrsMappingResponse(BaseModel):
+    analysis_id: str
+    spec_id: str
+    srs_name: str
+    skill_used: str = "qa-srs-mapper"
+    summary: SrsMappingSummary
+    items: List[SrsRequirementMappingItem]
+    srs_content: str = ""
+
+
+ReviewVerdict = Literal["APPROVED", "NEEDS_REVISION", "REJECTED"]
+
+
+class TestReviewRequest(BaseModel):
+    spec_id: str
+    test_case_ids: List[str] = Field(default_factory=list)
+
+
+class TestCaseReviewItem(BaseModel):
+    test_id: str
+    verdict: ReviewVerdict
+    quality_score: int = Field(ge=0, le=100)
+    issues: List[str] = Field(default_factory=list)
+    suggestions: List[str] = Field(default_factory=list)
+
+
+class TestReviewResponse(BaseModel):
+    skill_used: str = "qa-senior-reviewer"
+    average_score: float
+    approved: int
+    needs_revision: int
+    rejected: int
+    suite_gaps: List[str] = Field(default_factory=list)
+    items: List[TestCaseReviewItem]
+
+
+class PlaywrightExportRequest(BaseModel):
+    spec_id: str
+    test_case_ids: List[str] = Field(default_factory=list)
+    target_base_url: Optional[str] = None
+
+
+class SrsTestCoverageItem(BaseModel):
+    req_id: str
+    title: str
+    category: str = "FUNCTIONAL"
+    swagger_status: SrsCoverageStatus
+    mapped_endpoints: List[str] = Field(default_factory=list)
+    test_count: int = 0
+    test_ids: List[str] = Field(default_factory=list)
+    covered_by_tests: bool = False
+
+
+class SrsTestCoverageResponse(BaseModel):
+    spec_id: str
+    srs_name: str
+    total_requirements: int
+    applicable_requirements: int
+    missing_in_swagger: int
+    covered_requirements: int
+    uncovered_req_ids: List[str] = Field(default_factory=list)
+    srs_test_coverage_pct: float
+    items: List[SrsTestCoverageItem] = Field(default_factory=list)
